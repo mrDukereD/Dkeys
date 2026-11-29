@@ -38,8 +38,13 @@ DEFINE_GUID(IID_IAudioRenderClient, 0xF294ACFC, 0x3146, 0x4483, 0xA7, 0xBF, 0xAD
 DEFINE_GUID(IID_IAudioCaptureClient, 0xC8ADBD64, 0xE71E, 0x48A0, 0xA4, 0xDE, 0x18, 0x5C, 0x39, 0x5C, 0xD3, 0x17);
 #include <stdarg.h>
 #include <mfplay.h>
+#include <mftransform.h>
+#include <mferror.h>
+#include <codecapi.h>
 #include "cutter.h"
+#include "..\vcam\vcamshm.h"
 #pragma comment(lib, "mfplay.lib")
+#pragma comment(lib, "ws2_32.lib")
 
 #pragma comment(lib, "kernel32.lib")
 #pragma comment(lib, "user32.lib")
@@ -87,7 +92,7 @@ X(A_COPY, "copy", AK_BUF) X(A_PASTE, "paste", AK_PASTE) X(A_BUFFER, "buffer", AK
 X(A_RUN, "run", AK_CMD) X(A_ADMIN, "admin", AK_CMD) X(A_PY, "py", AK_CMD) X(A_PYRUN, "pyrun", AK_NONE) X(A_TOPMOST, "topmost", AK_NONE) \
 X(A_TOTRAY, "totray", AK_NONE) X(A_LAYOUT, "layout", AK_NONE) X(A_PAUSE, "pause", AK_NONE) X(A_WEBCAM, "webcam", AK_NONE) X(A_STOPWATCH, "stopwatch", AK_NONE) \
 X(A_TIMER, "timer", AK_DUR) X(A_DRAW, "draw", AK_NONE) X(A_PICKER, "picker", AK_NONE) X(A_RECORD, "record", AK_NONE) X(A_SCRIPTS, "scripts", AK_NONE) \
-X(A_VOL, "volume", AK_NONE) X(A_VOLSET, "volumeset", AK_NONE) X(A_DUP, "duplicate", AK_NONE) X(A_MACRO, "macro", AK_NONE) X(A_RECORDS, "records", AK_NONE) \
+X(A_VOL, "volume", AK_NONE) X(A_VOLSET, "volumeset", AK_NONE) X(A_DUP, "duplicate", AK_NONE) X(A_PHVERT, "phonevertical", AK_NONE) X(A_MACRO, "macro", AK_NONE) X(A_RECORDS, "records", AK_NONE) \
 X(A_AUDIO, "audio", AK_NONE) X(A_CUTTER, "cutter", AK_CMD) X(A_VOICE, "voice", AK_NONE) X(A_SCRIPTN, "script", AK_SCRN) X(A_VOICECMD, "voicecmd", AK_NONE) X(A_TRAYMENU, "traymenu", AK_NONE) X(A_TAKE, "take", AK_NONE) X(A_CALENDAR, "calendar", AK_CMD) X(A_EXIT, "exit", AK_NONE) X(A_KILL, "kill", AK_CMD)
 #define ACT_ID(id, nm, k) id,
 enum { A_NONE, ACTION_LIST(ACT_ID) A_COUNT };
@@ -161,6 +166,9 @@ static void RecShowSync(void); static BOOL RecBusy(void); static void RecMark(vo
 static volatile LONG g_vOn; static int g_vLim = 50, g_vCeil, g_vBoost; static wchar_t g_vDev[80];     // стабильная громкость: вкл, порог пика %, потолок громкости %, подтяжка тихого %, устройство
 static void VolToggle(void); static void VolOpen(void); static void VolSync(void);
 static volatile LONG g_dOn; static wchar_t g_dSrc[80], g_dDst[80]; static int g_dLat = 20; static void DupSync(void), DupToggle(void), MacroToggle(DWORD mods);      // дублирование звука: вкл, источник (пусто - по умолчанию), приёмник
+// камера телефона ([Phone]): поток H.264 с телефона -> общая память -> dkvcam.dll («DKeys Camera»). Ini разбирается в g_phc, в рабочие переменные - PhCommit.
+struct PhCfg { LONG on, vert; int port; wchar_t adb[260], serial[64]; };
+static PhCfg g_phc; static volatile LONG g_phVert; static int g_phPort = 28700; static wchar_t g_phAdb[260], g_phSerial[64]; static void PhSync(void), PhVertToggle(void);
 static volatile BYTE g_ioKey[65536], g_ioMouse[8]; static volatile DWORD g_ioHit[65536], g_ioMHit[8], g_ioMUp[8]; static volatile DWORD g_ioWheelT; static volatile int g_ioWheelD;   // состояние ввода для оверлея (из хуков)
 static OvCfg *OvCfgGet(const wchar_t *stem, BOOL create) {
     for (int i = 0; i < g_novc; i++) if (!lstrcmpiW(g_ovc[i].stem, stem)) return &g_ovc[i];
@@ -259,6 +267,12 @@ X(L_DUP_DEF, "dup.default", L"Устройство по умолчанию") \
 X(L_DUP_TOASTON, "dup.toast_on", L"Дублирование звука: включено") \
 X(L_DUP_TOASTOFF, "dup.toast_off", L"Дублирование звука: выключено") \
 X(L_DUP_NODST,"dup.nodst", L"Выберите приёмник в меню «Дублирование звука»") \
+X(L_TRAY_PHONE, "tray.phone", L"Камера телефона") \
+X(L_PH_VERT, "phone.vertical", L"Вертикально (9:16)") \
+X(L_PH_ST0, "phone.st_nocam", L"Камера DKeys не создана") \
+X(L_PH_ST1, "phone.st_idle", L"Камеру не открыли") \
+X(L_PH_ST2, "phone.st_wait", L"Ждём телефон…") \
+X(L_PH_ST3, "phone.st_on", L"Подключено: %dx%d, %d fps") \
 X(L_VOL_SET, "vol.set", L"Окно настройки порога…") \
 X(L_VOL_DEV, "vol.device", L"Устройство вывода") \
 X(L_VOL_DEVDEF, "vol.device_def", L"По умолчанию") \
@@ -754,7 +768,7 @@ static void WriteText(const wchar_t *path, const wchar_t *text) {
     WriteAtomic(path, u, n); Free(u);
 }
 static void MemPath(wchar_t *out, const wchar_t *name) { lstrcpynW(out, g_memDir, MAX_PATH); Cat(out, MAX_PATH, name); }
-#include "calendar.h"                                   // ядро календаря (события, ICS, повторы, часовые пояса); testsun.cmd
+#include "calendar.h"                                   // ядро календаря (события, ICS, повторы, часовые пояса); tests\run.cmd
 #include "calview.h"                                   // логика вида календаря (сетка месяца, события по дням); tests\run.cmd
 #include "calsync.h"                                   // синхронизация календаря со скриптами-источниками (слияние, запуск скрипта); tests\run.cmd
 
@@ -767,7 +781,8 @@ static BOOL IsDark(void) {
 
 #ifdef DKDEBUG
 static void Log(const wchar_t *fmt, ...) {
-    wchar_t b[600], p[MAX_PATH]; va_list ap; va_start(ap, fmt); int n = wvsprintfW(b, fmt, ap); va_end(ap);
+    wchar_t b[600], p[MAX_PATH]; int n = wsprintfW(b, L"%u.%03u ", GetTickCount() / 1000 % 1000, GetTickCount() % 1000);
+    va_list ap; va_start(ap, fmt); n += wvsprintfW(b + n, fmt, ap); va_end(ap);
     lstrcpyW(b + n, L"\r\n"); n += 2;
     GetTempPathW(MAX_PATH, p); lstrcatW(p, L"dkeys.log");
     char u[1300]; int l = WideCharToMultiByte(CP_UTF8, 0, b, n, u, 1300, NULL, NULL);
@@ -969,6 +984,7 @@ Language=ru
 ;     volume                    стабильная громкость вкл/выкл (секция [Volume])
 ;     volumeset                 окно настройки порога громкости
 ;     duplicate                 дублирование звука на второе устройство вкл/выкл (секция [Duplicate])
+;     phonevertical             камера телефона: вертикальный холст 9:16 вкл/выкл (секция [Phone])
 ;     macro                     запись действий клавиатуры и мыши: 1-е нажатие - кнопка на экране, 2-е - старт, 3-е - стоп (или кнопка: клик - старт/пауза, Ctrl+клик - стоп);
 ;                               результат - скрипт records\rec_*.py (настройки скорости, повторов и клика по кнопке - в начале скрипта). Пока скрипт воспроизводится, это же
 ;                               действие его останавливает. Секция [Macro]: HoverMs - через сколько мс неподвижности записывать положение курсора
@@ -1366,6 +1382,20 @@ PowerShell=powershell.exe
 ;Boost=0
 ; Device: имя устройства вывода, пусто - устройство по умолчанию
 ;Device=
+
+[Phone]
+; Камера телефона: пока кто-то открыл виртуальную камеру «DKeys Camera», DKeys берёт поток с Android-телефона (приложение WebCam, USB-отладка, adb)
+; и отдаёт его камере. Холст и статус - в меню значка («Камера телефона»)
+; Enabled: 1 включена | 0 выключена
+;Enabled=1
+; Vertical: 1 вертикальный холст 9:16 (картинка вписывается в кадр камеры с полями по бокам) | 0 горизонтальный 16:9
+;Vertical=0
+; Port: порт приложения на телефоне (adb forward tcp:Port tcp:Port)
+;Port=28700
+; Adb: путь к adb.exe, по умолчанию adb.exe из PATH
+;Adb=adb.exe
+; Serial: серийный номер устройства (adb devices), нужен, если подключено несколько; пусто - единственное
+;Serial=
 )INI";
 
 /* ---------- hotkey/config parsing ---------- */
@@ -1573,6 +1603,14 @@ static void AudCommit(void) {
     if (lstrcmpW(g_dSrc, g_aud.dSrc)) lstrcpynW(g_dSrc, g_aud.dSrc, 80);
     if (lstrcmpW(g_dDst, g_aud.dDst)) lstrcpynW(g_dDst, g_aud.dDst, 80);
     InterlockedExchange(&g_vOn, g_aud.vOn); InterlockedExchange(&g_dOn, g_aud.dOn);
+}
+static LONG g_phOnNow;                                                                // включён ли приём (g_phc.on после последней перечитки)
+static void PhCommit(void) {
+    if (g_phPort != g_phc.port) g_phPort = g_phc.port;
+    if (lstrcmpW(g_phAdb, g_phc.adb)) lstrcpynW(g_phAdb, g_phc.adb, 260);
+    if (lstrcmpW(g_phSerial, g_phc.serial)) lstrcpynW(g_phSerial, g_phc.serial, 64);
+    InterlockedExchange(&g_phVert, g_phc.vert); InterlockedExchange(&g_phOnNow, g_phc.on);
+    PhSync();
 }
 /* ---------- сторож VPN ([Guard]): трафик идёт мимо туннеля - убить процессы ----------
    Проверка без сети и пингов: у VPN-адаптера есть IPv4 (не 169.254.*), адаптер поднят, и лучший
@@ -1884,6 +1922,7 @@ static void CfgDefaults(void) {
     g_rNoTb = TRUE; g_rCur = TRUE; g_rFx = TRUE; g_ringOn = TRUE; g_ringUp = TRUE; g_fxAll = TRUE; g_hlR = 22; g_hlA = 24; g_ringMs = 450; g_ringSz = 34; g_hlCol = 0xFFD60A; g_clL = 0x0A84FF; g_clR = 0xFF453A; g_rScr = 0; g_rMic[0] = 0; g_rDir[0] = 0; g_rTrk[0][0] = g_rTrk[1][0] = g_rTrk[2][0] = 0; g_rBeep = TRUE; g_rLvl = TRUE; g_rBeepHz = 15000; g_rAk = 128; g_rFps = 30; g_rPos[0] = g_rPos[1] = -99999;
     g_rPwd = TRUE; g_rShow = FALSE; g_rOvOn = TRUE; g_novc = 0; g_nopos = 0;
     memset(&g_aud, 0, sizeof g_aud); g_aud.vLim = 50; g_aud.dLat = 20;
+    memset(&g_phc, 0, sizeof g_phc); g_phc.on = 1; g_phc.port = 28700; lstrcpyW(g_phc.adb, L"adb.exe");
     g_tmFg = RGB(255, 255, 255); g_tmBg = RGB(0, 0, 0); g_tmAlpha = 60; g_tmSize = 48; g_tmNFav = 0;
     for (int i = 0; i < 5; i++) {
         g_tmState[i].end = 0; g_tmState[i].pos[0] = g_tmState[i].pos[1] = 80 + i * 40; g_tmState[i].deadline = 0;
@@ -1999,6 +2038,12 @@ static void CfgCb(const wchar_t *s, const wchar_t *k, const wchar_t *v) {
         else if (!lstrcmpiW(k, L"Source")) lstrcpynW(g_aud.dSrc, v, 80);
         else if (!lstrcmpiW(k, L"Sink")) lstrcpynW(g_aud.dDst, v, 80);
         else if (!lstrcmpiW(k, L"Latency")) { g_aud.dLat = ToInt(v); if (g_aud.dLat < 0) g_aud.dLat = 0; if (g_aud.dLat > 300) g_aud.dLat = 300; }
+    } else if (!lstrcmpiW(s, L"Phone")) {
+        if (!lstrcmpiW(k, L"Enabled")) g_phc.on = ToInt(v) != 0;
+        else if (!lstrcmpiW(k, L"Vertical")) g_phc.vert = ToInt(v) != 0;
+        else if (!lstrcmpiW(k, L"Port")) g_phc.port = Clamp(ToInt(v), 1, 65535);
+        else if (!lstrcmpiW(k, L"Adb")) { if (*v) lstrcpynW(g_phc.adb, v, 260); }
+        else if (!lstrcmpiW(k, L"Serial")) lstrcpynW(g_phc.serial, v, 64);
     } else if (!lstrcmpiW(s, L"Timer")) {
         if (!lstrcmpiW(k, L"FontColor")) g_tmFg = HexRgb(v);
         else if (!lstrcmpiW(k, L"BgColor")) g_tmBg = HexRgb(v);
@@ -2166,7 +2211,7 @@ static void LoadConfig(void) {
     SchClear(); CfgDefaults();
     IniParse(t, CfgCb);
     Free(t);
-    AudCommit();
+    AudCommit(); PhCommit();
     GuardSync();
     SchFinish();
     Bind *old = g_bind; int oldn = g_nbind;
@@ -3925,6 +3970,7 @@ static void ExecBind(const Bind *b) {
     case A_VOL: VolToggle(); break;
     case A_VOLSET: VolOpen(); break;
     case A_DUP: DupToggle(); break;
+    case A_PHVERT: PhVertToggle(); break;
     case A_MACRO: MacroToggle(b->mods); break;
     case A_RECORDS: OpenPopup(PM_RECORDS, 0); break;
     case A_AUDIO: RecAudioOpen(); break;
@@ -10317,6 +10363,287 @@ static void Cmd(int c) {
 static void DupSync(void) { DupNs::Sync(); }
 static void DupToggle(void) { DupNs::Cmd(700); }
 
+/* ---------- камера телефона: TCP (adb forward) -> протокол WebCam v2 -> декодер H.264 (MFT) -> вписанный кадр NV12 в общую память (vcam\vcamshm.h) ----------
+   Работает в своём потоке. Пока DLL камеры не создана или камеру никто не открыл, поток спит (опрос раз в 150-500 мс) и телефон не трогает. */
+namespace PhoneNs {
+DEFINE_GUID(CLSID_PhH264Dec, 0x62CE7E72, 0x4C71, 0x4D20, 0xB1, 0x5D, 0x45, 0x28, 0x31, 0xA8, 0x7D, 0x9D);
+static HANDLE th; static volatile LONG stopF;
+static volatile LONG stSt, stW, stH, stFps;          // статус для меню: 0 камера DKeys не создана, 1 камеру не открыли, 2 ждём телефон, 3 идёт поток; размер и fps
+static VcamShm *shm;
+static const int kPktMax = 6 << 20;
+
+static UINT32 Be32(const BYTE *p) { return (UINT32)p[0] << 24 | (UINT32)p[1] << 16 | (UINT32)p[2] << 8 | p[3]; }
+static BOOL CamOpen(void) { return shm && shm->open && (LONGLONG)(GetTickCount64() - shm->hb) < VCAM_HB_MS; }
+static BOOL Alive(void) { return !stopF && CamOpen(); }
+static void SleepA(int ms) { for (int t = 0; t < ms && Alive(); t += 50) Sleep(50); }
+
+/* ---- публикация кадра: вписать в camW x camH (чёрные поля), без растяжения ---- */
+static int *xmY, *xmU; static int xmFw, xmSw;
+static unsigned long long geom[VCAM_NBUF];
+static void Fill8(BYTE *d, size_t n, BYTE v) { UINT64 q = 0x0101010101010101ull * v; size_t i = 0; for (; i + 8 <= n; i += 8) *(UINT64 *)(d + i) = q; for (; i < n; i++) d[i] = v; }
+static void Copy8(BYTE *d, const BYTE *s, size_t n) { size_t i = 0; for (; i + 8 <= n; i += 8) *(UINT64 *)(d + i) = *(const UINT64 *)(s + i); for (; i < n; i++) d[i] = s[i]; }
+static void Publish(const BYTE *base, int pitch, int alH, int sw, int sh) {
+    int dw = (int)shm->camW, dh = (int)shm->camH;
+    if (dw < 64 || dh < 64 || dw > VCAM_MAXW || dh > VCAM_MAXH || ((dw | dh) & 1)) { dw = 1920; dh = 1080; }
+    int fw, fh;
+    if ((long long)sw * dh >= (long long)sh * dw) { fw = dw; fh = (int)((long long)sh * dw / sw); } else { fh = dh; fw = (int)((long long)sw * dh / sh); }
+    fw &= ~1; fh &= ~1;
+    if (fw < 2 || fh < 2 || sw < 2 || sh < 2) return;
+    int ox = ((dw - fw) / 2) & ~1, oy = ((dh - fh) / 2) & ~1;
+    long i = (shm->last + 1) % VCAM_NBUF; if (i < 0) i = 0;
+    VcamBuf *b = &shm->b[i]; BYTE *d = (BYTE *)shm + VCAM_HDR + (size_t)i * VCAM_BUFSZ;
+    InterlockedIncrement(&b->gen);                                                   // нечётное: идёт запись
+    unsigned long long key = (unsigned long long)dw | (unsigned long long)dh << 12 | (unsigned long long)fw << 24 | (unsigned long long)fh << 36;
+    if (geom[i] != key) { geom[i] = key; if (fw != dw || fh != dh) { Fill8(d, (size_t)dw * dh, 16); Fill8(d + (size_t)dw * dh, (size_t)dw * dh / 2, 128); } }
+    b->w = dw; b->h = dh;
+    BYTE *dy = d + (size_t)oy * dw + ox, *duv = d + (size_t)dw * dh + (size_t)(oy / 2) * dw + ox;
+    const BYTE *sy = base, *suv = base + (size_t)pitch * alH;
+    if (fw == sw && fh == sh) {
+        for (int j = 0; j < fh; j++) Copy8(dy + (size_t)j * dw, sy + (size_t)j * pitch, fw);
+        for (int j = 0; j < fh / 2; j++) Copy8(duv + (size_t)j * dw, suv + (size_t)j * pitch, fw);
+    } else {
+        if (!xmY) { xmY = (int *)Alloc(VCAM_MAXW * sizeof(int)); xmU = (int *)Alloc(VCAM_MAXW * sizeof(int)); }
+        if (xmFw != fw || xmSw != sw) { for (int x = 0; x < fw; x++) xmY[x] = (int)((long long)x * sw / fw); for (int x = 0; x < fw / 2; x++) xmU[x] = (int)((long long)x * (sw / 2) / (fw / 2)); xmFw = fw; xmSw = sw; }
+        for (int j = 0; j < fh; j++) {
+            const BYTE *sr = sy + (size_t)((long long)j * sh / fh) * pitch; BYTE *dp = dy + (size_t)j * dw;
+            for (int x = 0; x < fw; x++) dp[x] = sr[xmY[x]];
+        }
+        for (int j = 0; j < fh / 2; j++) {
+            const WORD *sr = (const WORD *)(suv + (size_t)((long long)j * (sh / 2) / (fh / 2)) * pitch); WORD *dp = (WORD *)(duv + (size_t)j * dw);
+            for (int x = 0; x < fw / 2; x++) dp[x] = sr[xmU[x]];
+        }
+    }
+    MemoryBarrier();
+    b->stamp = GetTickCount64();
+    InterlockedIncrement(&b->gen);                                                   // чётное: кадр готов
+    shm->last = i; InterlockedIncrement(&shm->seq);
+}
+
+/* ---- декодер H.264 (Media Foundation, низкая задержка, вывод NV12) ---- */
+struct Dec { IMFTransform *mft; ICodecAPI *api; IMFSample *outS; BOOL prov, bad; int sw, sh, fh, stride; int frames; };
+static Dec dc;
+static void DecClose(void) {
+    if (dc.outS) dc.outS->Release();
+    if (dc.api) dc.api->Release();
+    if (dc.mft) dc.mft->Release();
+    memset(&dc, 0, sizeof dc);
+}
+static BOOL DecSetOut(void) {                                                         // выбрать NV12 и прочитать геометрию кадра
+    IMFMediaType *t = NULL; BOOL ok = FALSE;
+    for (DWORD i = 0; !ok && SUCCEEDED(dc.mft->GetOutputAvailableType(0, i, &t)); i++) {
+        GUID sub; if (SUCCEEDED(t->GetGUID(MF_MT_SUBTYPE, &sub)) && sub == MFVideoFormat_NV12 && SUCCEEDED(dc.mft->SetOutputType(0, t, 0))) ok = TRUE;
+        t->Release();
+    }
+    if (!ok) return FALSE;
+    IMFMediaType *c = NULL; if (FAILED(dc.mft->GetOutputCurrentType(0, &c))) return FALSE;
+    UINT32 w = 0, h = 0; MFGetAttributeSize(c, MF_MT_FRAME_SIZE, &w, &h);
+    dc.fh = (int)h; dc.sw = (int)w; dc.sh = (int)h;
+    MFVideoArea ap; if (SUCCEEDED(c->GetBlob(MF_MT_MINIMUM_DISPLAY_APERTURE, (UINT8 *)&ap, sizeof ap, NULL)) && ap.Area.cx > 0 && ap.Area.cy > 0) { dc.sw = ap.Area.cx; dc.sh = ap.Area.cy; }
+    int st = (int)MFGetAttributeUINT32(c, MF_MT_DEFAULT_STRIDE, 0); dc.stride = st > 0 ? st : (int)w;
+    c->Release();
+    MFT_OUTPUT_STREAM_INFO si; memset(&si, 0, sizeof si); dc.mft->GetOutputStreamInfo(0, &si);
+    dc.prov = (si.dwFlags & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES)) != 0;
+    if (dc.outS) { dc.outS->Release(); dc.outS = NULL; }
+    if (!dc.prov) {
+        IMFMediaBuffer *mb = NULL;
+        if (FAILED(MFCreateAlignedMemoryBuffer(si.cbSize ? si.cbSize : (DWORD)(dc.stride * dc.fh * 3 / 2), 63, &mb))) return FALSE;
+        if (FAILED(MFCreateSample(&dc.outS))) { mb->Release(); return FALSE; }
+        dc.outS->AddBuffer(mb); mb->Release();
+    }
+    Log(L"Phone: вывод декодера %dx%d (кадр %dx%d), шаг %d, сам даёт кадры %d, cbSize %u, флаги %X, выравн. %u", dc.sw, dc.sh, (int)w, (int)h, dc.stride, dc.prov, (UINT)si.cbSize, (UINT)si.dwFlags, (UINT)si.cbAlignment);
+    return TRUE;
+}
+static BOOL DecOpen(int w, int h) {
+    memset(&dc, 0, sizeof dc);
+    if (FAILED(CoCreateInstance(CLSID_PhH264Dec, NULL, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dc.mft)))) { dc.mft = NULL; return FALSE; }
+    IMFAttributes *a = NULL;
+    if (SUCCEEDED(dc.mft->GetAttributes(&a)) && a) { a->SetUINT32(MF_LOW_LATENCY, TRUE); a->Release(); }
+    if (SUCCEEDED(dc.mft->QueryInterface(IID_PPV_ARGS(&dc.api))) && dc.api) { VARIANT v; memset(&v, 0, sizeof v); v.vt = VT_BOOL; v.boolVal = VARIANT_TRUE; dc.api->SetValue(&CODECAPI_AVLowLatencyMode, &v); }
+    IMFMediaType *t = NULL;
+    if (FAILED(MFCreateMediaType(&t))) { DecClose(); return FALSE; }
+    t->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video); t->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_H264);
+    MFSetAttributeSize(t, MF_MT_FRAME_SIZE, w, h); t->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
+    HRESULT hr = dc.mft->SetInputType(0, t, 0); t->Release();
+    if (FAILED(hr)) { DecClose(); return FALSE; }
+    if (!DecSetOut()) Log(L"Phone: вывод декодера пока не выбран");               // уточнится по MF_E_TRANSFORM_STREAM_CHANGE после разбора SPS
+    dc.mft->ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
+    dc.mft->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
+    return TRUE;
+}
+static void Emit(IMFSample *s) {                                                      // готовый кадр NV12 -> общая память
+    IMFMediaBuffer *mb = NULL; if (FAILED(s->ConvertToContiguousBuffer(&mb))) return;
+    IMF2DBuffer *b2 = NULL; BYTE *p = NULL; LONG pitch = 0; DWORD len = 0; BOOL two = FALSE;
+    mb->GetCurrentLength(&len);
+    if (SUCCEEDED(mb->QueryInterface(IID_PPV_ARGS(&b2))) && b2) { if (SUCCEEDED(b2->Lock2D(&p, &pitch))) two = TRUE; else { b2->Release(); b2 = NULL; } }
+    if (!two) { DWORD mx = 0; if (SUCCEEDED(mb->Lock(&p, &mx, &len))) pitch = dc.stride; else p = NULL; }
+    if (p && pitch > 0 && dc.sw > 0 && dc.sh > 0 && shm) {
+        int alH = dc.fh; if (alH < dc.sh) alH = dc.sh;
+        if ((size_t)len >= (size_t)pitch * dc.sh * 3 / 2 && (size_t)len < (size_t)pitch * alH * 3 / 2) alH = (int)((size_t)len * 2 / 3 / pitch);
+        if ((size_t)pitch * alH * 3 / 2 <= (size_t)len || two) { Publish(p, (int)pitch, alH, dc.sw, dc.sh); dc.frames++; }
+    }
+    if (two) { b2->Unlock2D(); b2->Release(); } else if (p) mb->Unlock();
+    mb->Release();
+}
+static void Drain(void) {                                                             // забрать все готовые кадры
+    for (;;) {
+        MFT_OUTPUT_DATA_BUFFER ob; memset(&ob, 0, sizeof ob); ob.pSample = dc.prov ? NULL : dc.outS;
+        if (dc.outS) { IMFMediaBuffer *ob0 = NULL; if (SUCCEEDED(dc.outS->GetBufferByIndex(0, &ob0))) { ob0->SetCurrentLength(0); ob0->Release(); } }   // буфер используется повторно
+        DWORD stat = 0; HRESULT hr = dc.mft->ProcessOutput(0, 1, &ob, &stat);
+        if (ob.pEvents) ob.pEvents->Release();
+        if (hr == MF_E_TRANSFORM_NEED_MORE_INPUT) return;
+        if (hr == MF_E_TRANSFORM_STREAM_CHANGE) { if (!DecSetOut()) { dc.bad = TRUE; return; } continue; }
+        if (FAILED(hr)) { Log(L"Phone: ProcessOutput 0x%08X (кадров %d)", (UINT)hr, dc.frames); dc.bad = TRUE; return; }
+        if (ob.pSample) { Emit(ob.pSample); if (dc.prov) ob.pSample->Release(); }
+    }
+}
+static BOOL Feed(const BYTE *p1, int n1, const BYTE *p2, int n2, LONGLONG t100) {      // пакет в декодер сразу (кадр = пакет, следующего не ждём)
+    IMFMediaBuffer *mb = NULL; IMFSample *sm = NULL; BYTE *d = NULL; BOOL ok = FALSE;
+    if (FAILED(MFCreateMemoryBuffer(n1 + n2, &mb)) || FAILED(mb->Lock(&d, NULL, NULL))) { if (mb) mb->Release(); return FALSE; }
+    if (n1) Copy8(d, p1, n1); Copy8(d + n1, p2, n2);
+    mb->Unlock(); mb->SetCurrentLength(n1 + n2);
+    if (SUCCEEDED(MFCreateSample(&sm))) {
+        sm->AddBuffer(mb); sm->SetSampleTime(t100);
+        HRESULT hr = dc.mft->ProcessInput(0, sm, 0);
+        if (hr == MF_E_NOTACCEPTING) { Drain(); hr = dc.mft->ProcessInput(0, sm, 0); }
+        ok = SUCCEEDED(hr);
+        if (!ok) Log(L"Phone: ProcessInput 0x%08X", (UINT)hr);
+        sm->Release();
+    }
+    mb->Release();
+    return ok;
+}
+
+/* ---- сеть ---- */
+static BOOL AdbForward(void) {                                                       // adb forward tcp:порт tcp:порт (без окна)
+    wchar_t cmd[420]; int n = wsprintfW(cmd, L"\"%s\"", g_phAdb);
+    if (g_phSerial[0]) n += wsprintfW(cmd + n, L" -s %s", g_phSerial);
+    wsprintfW(cmd + n, L" forward tcp:%d tcp:%d", g_phPort, g_phPort);
+    STARTUPINFOW si; memset(&si, 0, sizeof si); si.cb = sizeof si; si.dwFlags = STARTF_USESHOWWINDOW; si.wShowWindow = SW_HIDE;
+    PROCESS_INFORMATION pi;
+    if (!CreateProcessW(NULL, cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) { Log(L"Phone: adb не запустился (%u)", GetLastError()); return FALSE; }
+    CloseHandle(pi.hThread);
+    DWORD rc = (DWORD)-1; BOOL done = FALSE;
+    for (int i = 0; i < 400 && Alive(); i++) if (WaitForSingleObject(pi.hProcess, 50) == WAIT_OBJECT_0) { GetExitCodeProcess(pi.hProcess, &rc); done = TRUE; break; }
+    if (!done) TerminateProcess(pi.hProcess, 1);                                       // свой дочерний процесс (по дескриптору)
+    CloseHandle(pi.hProcess);
+    Log(L"Phone: adb forward -> %d", (int)rc);
+    return done && rc == 0;
+}
+static SOCKET sk = INVALID_SOCKET; static LONG sentV;
+static void PollVert(void) {                                                         // галочка «Вертикально» сменилась - сразу новая команда холста
+    LONG v = g_phVert;
+    if (v != sentV) { BYTE c = v ? 0x03 : 0x02; if (send(sk, (const char *)&c, 1, 0) == 1) sentV = v; }
+}
+static int RecvAll(BYTE *p, int n) {                                                 // 1 - получили, 0 - отменено (камеру закрыли и т.п.), -1 - соединение закрыто
+    int got = 0;
+    while (got < n) {
+        int r = recv(sk, (char *)p + got, n - got, 0);
+        if (r > 0) { got += r; continue; }
+        if (r == 0 || WSAGetLastError() != WSAETIMEDOUT) return -1;
+        if (!Alive()) return 0;
+        PollVert();
+    }
+    return 1;
+}
+static BYTE *pkt; static BYTE prm[2048]; static int prmN; static int fails;
+
+static BOOL Session(void) {                                                          // одно подключение к телефону; TRUE - кадры шли
+    static BOOL fwdOk;
+    stSt = 2;
+    BOOL got = FALSE;
+    if (!fwdOk) { if (!AdbForward()) { SleepA(3000); return FALSE; } fwdOk = TRUE; }
+    sk = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (sk == INVALID_SOCKET) { SleepA(1000); return FALSE; }
+    sockaddr_in a; memset(&a, 0, sizeof a); a.sin_family = AF_INET; a.sin_port = htons((u_short)g_phPort); a.sin_addr.s_addr = 0x0100007F;
+    DWORD to = 300; setsockopt(sk, SOL_SOCKET, SO_RCVTIMEO, (const char *)&to, sizeof to);
+    BOOL nd = TRUE; setsockopt(sk, IPPROTO_TCP, TCP_NODELAY, (const char *)&nd, sizeof nd);
+    if (connect(sk, (sockaddr *)&a, sizeof a) != 0) { fwdOk = FALSE; goto done; }
+    sentV = -1; PollVert();                                                          // команда холста сразу после подключения
+    {
+        BYTE hd[24]; int r = RecvAll(hd, 24);
+        if (r != 1) { if (r < 0) fwdOk = FALSE; goto done; }
+        if (hd[0] != 'W' || hd[1] != 'C' || hd[2] != 'A' || hd[3] != 'M' || (hd[4] << 8 | hd[5]) != 2 || (hd[6] << 8 | hd[7]) != 1) { Log(L"Phone: чужой заголовок"); fwdOk = FALSE; goto done; }
+        int w = (int)Be32(hd + 8), h = (int)Be32(hd + 12);
+        if (w < 64 || h < 64 || w > 4096 || h > 4096) goto done;
+        Log(L"Phone: сеанс %dx%d, %d fps", w, h, (int)Be32(hd + 16));
+        if (!DecOpen(w, h)) { Log(L"Phone: декодер H.264 недоступен"); SleepA(3000); goto done; }
+        prmN = 0; stW = w; stH = h; stSt = 3;
+        DWORD t0 = GetTickCount(); int cnt = 0; const wchar_t *why = L"?";
+        for (;;) {
+            BYTE ph[16];
+            int rr = RecvAll(ph, 16); if (rr != 1) { why = rr ? L"телефон закрыл соединение" : L"камеру закрыли"; break; }
+            UINT32 fl = Be32(ph + 8), len = Be32(ph + 12);
+            if (len > (UINT32)kPktMax) { why = L"пакет слишком большой"; break; }
+            if (len && RecvAll(pkt, (int)len) != 1) { why = L"обрыв данных пакета"; break; }
+            if (!Alive()) { why = L"камеру закрыли"; break; }
+            PollVert();
+            LONGLONG ts = ((LONGLONG)Be32(ph) << 32 | Be32(ph + 4)) * 10;
+            if (fl & 1) { prmN = len < sizeof prm ? (int)len : 0; if (prmN) Copy8(prm, pkt, prmN); continue; }   // SPS/PPS: прицепим к ключевому кадру
+            int before = dc.frames;
+            BOOL ok = (fl & 2) && prmN ? Feed(prm, prmN, pkt, (int)len, ts) : Feed(NULL, 0, pkt, (int)len, ts);
+            if (!ok) { why = L"декодер не принял пакет"; break; }
+            Drain();
+            if (dc.bad) { why = L"ошибка декодера"; break; }
+            cnt += dc.frames - before;
+            DWORD now = GetTickCount();
+            if (now - t0 >= 1000) { stFps = (cnt * 1000 + (int)(now - t0) / 2) / (int)(now - t0); cnt = 0; t0 = now; }
+        }
+        Log(L"Phone: сеанс закончен: %s", why);
+    }
+done:
+    got = dc.frames > 0;
+    DecClose();
+    closesocket(sk); sk = INVALID_SOCKET;
+    stFps = 0; stSt = CamOpen() ? 2 : 1;
+    return got;
+}
+
+static DWORD WINAPI Worker(LPVOID) {
+    CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    BOOL mf = SUCCEEDED(MFStartup(MF_VERSION, MFSTARTUP_LITE));
+    WSADATA wd; BOOL ws = WSAStartup(MAKEWORD(2, 2), &wd) == 0;
+    HANDLE hm = NULL; pkt = (BYTE *)Alloc(kPktMax + 16);
+    while (!stopF) {
+        if (!shm) {
+            hm = OpenFileMappingW(FILE_MAP_READ | FILE_MAP_WRITE, FALSE, VCAM_SHM_NAME);
+            if (hm) {
+                shm = (VcamShm *)MapViewOfFile(hm, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, VCAM_SHM_SIZE);
+                if (shm && (shm->magic != VCAM_MAGIC || shm->version != VCAM_VERSION)) { UnmapViewOfFile(shm); shm = NULL; }
+                if (!shm) { CloseHandle(hm); hm = NULL; }
+            }
+            if (!shm) { stSt = 0; for (int i = 0; i < 10 && !stopF; i++) Sleep(50); continue; }
+        }
+        if (!CamOpen()) { stSt = 1; Sleep(150); continue; }
+        if (!ws || !mf || !pkt) { stSt = 2; Sleep(1000); continue; }
+        fails = Session() ? 0 : fails + 1;                                            // телефон после смены холста ~1 с пересоздаёт кодировщик: пока кадров нет - паузы длиннее
+        SleepA(fails > 2 ? 2500 : fails ? 1500 : 800);                                // обрыв: переподключение с паузой
+    }
+    if (shm) { UnmapViewOfFile(shm); shm = NULL; } if (hm) CloseHandle(hm);
+    Free(pkt); pkt = NULL;
+    if (ws) WSACleanup();
+    if (mf) MFShutdown();
+    CoUninitialize(); return 0;
+}
+static void Stop(void) { if (th) { stopF = 1; WaitForSingleObject(th, 8000); CloseHandle(th); th = NULL; } }
+static void Sync(void) {
+    if (g_phOnNow && !th) { stopF = 0; th = CreateThread(NULL, 0, Worker, NULL, 0, NULL); }
+    else if (!g_phOnNow) { Stop(); stSt = 1; }
+}
+static HMENU Menu(void) {
+    HMENU m = CreatePopupMenu(); wchar_t t[120];
+    AppendMenuW(m, MF_STRING | (g_phVert ? MF_CHECKED : 0), 780, Tr(L_PH_VERT));
+    LONG s = stSt;
+    if (s == 3) wsprintfW(t, Tr(L_PH_ST3), (int)stW, (int)stH, (int)stFps); else lstrcpynW(t, Tr(s == 0 ? L_PH_ST0 : s == 1 ? L_PH_ST1 : L_PH_ST2), 120);
+    AppendMenuW(m, MF_STRING | MF_GRAYED, 781, t);
+    return m;
+}
+static void Cmd(int c) {
+    if (c == 780) { LONG v = !g_phVert; InterlockedExchange(&g_phVert, v); IniSet(L"Phone", L"Vertical", v ? L"1" : L"0"); Log(L"Phone: вертикально = %d", (int)v); }
+}
+}   // namespace PhoneNs
+static void PhSync(void) { PhoneNs::Sync(); }
+static void PhVertToggle(void) { PhoneNs::Cmd(780); }
+
 static int g_nav[8], g_navN;                                  // путь к пункту: номера (без разделителей) по уровням
 static BOOL FindPath(HMENU m, UINT id, int depth) {            // ищет пункт id в дереве меню
     int n = GetMenuItemCount(m), k = 0;
@@ -12187,7 +12514,7 @@ static void HidCmd(int c) { ShowHidden(c - 200); }
 static const struct MenuMod { int lo, hi; void (*cmd)(int); BOOL (*keep)(int); } kMenuMods[] = {
     {20, 69, RecNs::Cmd, RecKeep}, {300, 500, RecNs::Cmd, RecKeep}, {1090, 1280, RecNs::Cmd, RecKeep},                // запись: настройки, микрофоны 30..47, мониторы 50..57, оверлеи
     {200, 232, HidCmd, KeepNone}, {1000, 1064, QrCmd, KeepNone},          // скрытые окна; быстрый запуск ([QuickRun], до 64)                                                   // скрытые окна (g_hid[32])
-    {600, 700, VolNs::Cmd, VolKeep}, {700, 760, DupNs::Cmd, KeepAll},
+    {600, 700, VolNs::Cmd, VolKeep}, {700, 760, DupNs::Cmd, KeepAll}, {780, 790, PhoneNs::Cmd, KeepAll},
     {899, 964, SchCmd, KeepAll}, {TM_ID, TM_ID + 80, TmCommand, TmKeep},
 };
 static void TrayMenuAt(POINT pt, int again);
@@ -12213,6 +12540,7 @@ static void TrayMenuAt(POINT pt, int again) {
     AppendMenuW(m, MF_SEPARATOR, 0, NULL);
     AppendMenuW(m, MF_POPUP | (g_vOn ? MF_CHECKED : 0), (UINT_PTR)VolNs::Menu(), Tr(L_TRAY_VOL));
     AppendMenuW(m, MF_POPUP | (g_dOn ? MF_CHECKED : 0), (UINT_PTR)DupNs::Menu(), Tr(L_TRAY_DUP));
+    AppendMenuW(m, MF_POPUP | (PhoneNs::stSt == 3 ? MF_CHECKED : 0), (UINT_PTR)PhoneNs::Menu(), Tr(L_TRAY_PHONE));
     AppendMenuW(m, MF_POPUP | (TmAnyActive() ? MF_CHECKED : 0), (UINT_PTR)TmMenu(0), Tr(L_TRAY_TIMER));
     AddHk(m, MF_STRING, 73, Tr(L_TRAY_CAL), A_CALENDAR);
     AppendMenuW(m, MF_SEPARATOR, 0, NULL);
@@ -12375,7 +12703,7 @@ static LRESULT CALLBACK MainProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         return TRUE;
     case WM_QUERYENDSESSION: return TRUE;
     case WM_ENDSESSION: if (w) { for (int i = 0; i < g_nhid; i++) if (IsWindow(g_hid[i])) ShowWindow(g_hid[i], SW_SHOW); } return 0;
-    case WM_DESTROY: GuardStop(); CalClose(); if (RecNs::hw) DestroyWindow(RecNs::hw); VolNs::Stop(); DupNs::Stop(); CamRecNs::Stop(); PostQuitMessage(0); return 0;     // запись корректно дописывается
+    case WM_DESTROY: GuardStop(); CalClose(); if (RecNs::hw) DestroyWindow(RecNs::hw); VolNs::Stop(); DupNs::Stop(); PhoneNs::Stop(); CamRecNs::Stop(); PostQuitMessage(0); return 0;     // запись корректно дописывается
     }
     if (m == g_msgTaskbar && m) { TrayAdd(); return 0; }
     return DefWindowProcW(h, m, w, l);

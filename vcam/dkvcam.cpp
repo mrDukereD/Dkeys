@@ -16,6 +16,8 @@
 #include <ks.h>
 #include <ksmedia.h>
 #include <ksproxy.h>
+#include <sddl.h>
+#include "vcamshm.h"
 
 // GUID-ы, которых нет в import-библиотеках
 DEFINE_GUID(DK_PINNAME_VIDEO_CAPTURE, 0xFB6C4281, 0x0353, 0x11D1, 0x90, 0x5F, 0x00, 0x00, 0xC0, 0xCC, 0x16, 0xBA);
@@ -78,9 +80,71 @@ static void Log(const wchar_t *fmt, ...)
     CloseHandle(h);
 }
 
+// ================================================================ ОБЩАЯ ПАМЯТЬ С DKEYS
+// Секцию создаёт эта DLL (у службы есть SeCreateGlobalPrivilege) с DACL, пускающим запись интерактивных пользователей;
+// DKeys любых прав открывает её и кладёт кадры. Раскладка и протокол публикации - vcamshm.h.
+static VcamShm *g_shm;
+static HANDLE g_shmH;
+
+static void ShmEnsure()
+{
+    if (g_shm) return;
+    SECURITY_ATTRIBUTES sa; sa.nLength = sizeof sa; sa.bInheritHandle = FALSE; sa.lpSecurityDescriptor = NULL;
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(VCAM_SHM_SDDL, SDDL_REVISION_1, &sa.lpSecurityDescriptor, NULL))
+    { Log(L"Shm: SDDL ошибка %u", GetLastError()); return; }
+    HANDLE h = CreateFileMappingW(INVALID_HANDLE_VALUE, &sa, PAGE_READWRITE, 0, VCAM_SHM_SIZE, VCAM_SHM_NAME);
+    DWORD err = GetLastError();
+    LocalFree(sa.lpSecurityDescriptor);
+    if (!h) { Log(L"Shm: CreateFileMapping ошибка %u", err); return; }
+    VcamShm *s = (VcamShm *)MapViewOfFile(h, FILE_MAP_ALL_ACCESS, 0, 0, VCAM_SHM_SIZE);
+    if (!s) { Log(L"Shm: MapViewOfFile ошибка %u", GetLastError()); CloseHandle(h); return; }
+    if (s->magic != VCAM_MAGIC || s->version != VCAM_VERSION)     // новая секция (или чужая версия): заголовок с нуля
+    {
+        memset(s, 0, sizeof(VcamShm));
+        s->version = VCAM_VERSION; s->hdrSize = VCAM_HDR; s->bufSize = VCAM_BUFSZ;
+        MemoryBarrier();
+        s->magic = VCAM_MAGIC;
+    }
+    g_shmH = h; g_shm = s;
+    Log(L"Shm: создана/открыта (уже была: %d)", err == ERROR_ALREADY_EXISTS);
+}
+
+// «камеру открыли / закрыли»: DKeys по этому флагу включает и выключает приём с телефона
+static void ShmSetOpen(int open, UINT w, UINT h)
+{
+    ShmEnsure();
+    if (!g_shm) return;
+    if (open) { g_shm->camW = w; g_shm->camH = h; g_shm->hb = GetTickCount64(); }
+    InterlockedExchange(&g_shm->open, open);
+}
+
+// Последний опубликованный кадр DKeys нужного размера и не старше VCAM_STALE_MS -> buf; иначе false.
+static bool ShmRead(int w, int h, BYTE *buf)
+{
+    VcamShm *s = g_shm;
+    if (!s || s->magic != VCAM_MAGIC) return false;
+    size_t sz = ((size_t)w * h * 3 / 2) & ~(size_t)7;
+    if (sz > VCAM_BUFSZ) return false;
+    for (int attempt = 0; attempt < 2; attempt++)
+    {
+        long i = s->last;
+        if (i < 0 || i >= VCAM_NBUF) return false;
+        VcamBuf *b = &s->b[i];
+        long g1 = b->gen;
+        if (g1 & 1) continue;
+        MemoryBarrier();
+        unsigned long long st = b->stamp;
+        if (b->w != (UINT)w || b->h != (UINT)h || st == 0 || GetTickCount64() - st > VCAM_STALE_MS) return false;
+        Copy8(buf, (const BYTE *)s + VCAM_HDR + (size_t)i * VCAM_BUFSZ, sz);
+        MemoryBarrier();
+        if (b->gen == g1) return true;
+    }
+    return false;
+}
+
 // ================================================================ ИСТОЧНИК КАДРОВ
-// Единственное место, откуда берётся картинка. Сейчас - движущаяся тестовая картинка NV12.
-// Потом: читать последний кадр из общей памяти DKeys (см. README, раздел IPC); сигнатура останется той же.
+// Единственное место, откуда берётся картинка: кадр DKeys из общей памяти, а без него (DKeys не запущен, телефон не
+// подключён, кадры старше секунды) - «нет сигнала»: приглушённая тестовая картинка (движется - видно, что камера жива).
 
 struct Gen
 {
@@ -196,8 +260,14 @@ static const BYTE *GenFrame(Gen *g, UINT64 n)
 // ts - метка времени кадра (100 нс, база MFGetSystemTime). Будущая версия: брать из общей памяти DKeys.
 static bool GetFrame(Gen *g, UINT64 n, BYTE *buf, LONGLONG *ts)
 {
-    const BYTE *f = GenFrame(g, n);
-    Copy8(buf, f, ((size_t)g->w * g->h * 3 / 2) & ~(size_t)7);
+    if (g_shm) g_shm->hb = GetTickCount64();
+    if (!ShmRead(g->w, g->h, buf))
+    {
+        const BYTE *f = GenFrame(g, n);
+        size_t ysz = (size_t)g->w * g->h, tot = ysz * 3 / 2;
+        for (size_t i = 0; i < ysz; i++) buf[i] = (BYTE)(16 + ((f[i] - 16) >> 2));           // яркость /4
+        for (size_t i = ysz; i < tot; i++) buf[i] = (BYTE)(128 + (((int)f[i] - 128) >> 1));   // цвет /2
+    }
     *ts = MFGetSystemTime();
     return true;
 }
@@ -379,6 +449,7 @@ HRESULT MediaStream::Start(IMFMediaType *type)
     EnterCriticalSection(&cs); state = MF_STREAM_STATE_RUNNING; LeaveCriticalSection(&cs);
     hThread = CreateThread(NULL, 0, ThreadProc, this, 0, NULL);
     if (!hThread) { state = MF_STREAM_STATE_STOPPED; return HRESULT_FROM_WIN32(GetLastError()); }
+    ShmSetOpen(1, w, h);
     queue->QueueEventParamVar(MEStreamStarted, GUID_NULL, S_OK, NULL);
     return hr;
 }
@@ -404,6 +475,7 @@ HRESULT MediaStream::Stop()
     if (!queue) return MF_E_SHUTDOWN;
     EnterCriticalSection(&cs); state = MF_STREAM_STATE_STOPPED; LeaveCriticalSection(&cs);
     StopThread();
+    ShmSetOpen(0, w, h);
     queue->QueueEventParamVar(MEStreamStopped, GUID_NULL, S_OK, NULL);
     return S_OK;
 }
@@ -412,6 +484,7 @@ void MediaStream::Shutdown()
 {
     EnterCriticalSection(&cs); state = MF_STREAM_STATE_STOPPED; LeaveCriticalSection(&cs);
     StopThread();
+    if (g_shm) ShmSetOpen(0, w, h);
     EnterCriticalSection(&cs);
     IMFMediaEventQueue *q = queue; queue = NULL;
     IMFStreamDescriptor *d = desc; desc = NULL;
@@ -661,6 +734,7 @@ struct MediaSource : IMFMediaSourceEx, IMFGetService, IKsControl, IMFSampleAlloc
 
 HRESULT MediaSource::Init(IMFAttributes *from)
 {
+    ShmEnsure();
     HRESULT hr = MFCreateAttributes(&attrs, 8);
     if (FAILED(hr)) return hr;
     if (from) from->CopyAllItems(attrs);
