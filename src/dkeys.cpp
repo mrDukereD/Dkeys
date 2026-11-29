@@ -169,7 +169,7 @@ static void VolToggle(void); static void VolOpen(void); static void VolSync(void
 static volatile LONG g_dOn; static wchar_t g_dSrc[80], g_dDst[80]; static int g_dLat = 20; static void DupSync(void), DupToggle(void), MacroToggle(DWORD mods);      // дублирование звука: вкл, источник (пусто - по умолчанию), приёмник
 // камера телефона ([Phone]): поток H.264 с телефона -> общая память -> dkvcam.dll («DKeys Camera»). Ini разбирается в g_phc, в рабочие переменные - PhCommit.
 struct PhCfg { LONG on, vert, cam; int port; wchar_t adb[260], serial[64]; };
-static PhCfg g_phc; static volatile LONG g_phVert; static int g_phPort = 28700; static wchar_t g_phAdb[260], g_phSerial[64]; static void PhSync(void), PhVertToggle(void);
+static PhCfg g_phc; static volatile LONG g_phVert; static int g_phPort = 28700; static wchar_t g_phAdb[260], g_phSerial[64]; static void PhSync(void), PhVertToggle(void), PhMenuFill(HMENU m), PhMenuCmd(int c);
 static volatile BYTE g_ioKey[65536], g_ioMouse[8]; static volatile DWORD g_ioHit[65536], g_ioMHit[8], g_ioMUp[8]; static volatile DWORD g_ioWheelT; static volatile int g_ioWheelD;   // состояние ввода для оверлея (из хуков)
 static OvCfg *OvCfgGet(const wchar_t *stem, BOOL create) {
     for (int i = 0; i < g_novc; i++) if (!lstrcmpiW(g_ovc[i].stem, stem)) return &g_ovc[i];
@@ -210,7 +210,7 @@ static TmState g_tmState[5]; static int g_tmCurrent, g_tmMenuSlot;
 #define g_tmBlinkNext (g_tmState[g_tmCurrent].blinkNext)
 #define g_tmBlinkAgainAt (g_tmState[g_tmCurrent].blinkAgainAt)
 #define g_tmLast (g_tmState[g_tmCurrent].last)
-struct CamRec { wchar_t name[64]; int on, interval, limitMB, quality, minFree, hFrom, hTo, motion, dark, stamp; wchar_t dir[MAX_PATH]; };      // регистратор камеры: секция [Cam:имя]
+struct CamRec { wchar_t name[64]; int on, interval, limitMB, quality, minFree, hFrom, hTo, motion, dark, stamp, rot; wchar_t dir[MAX_PATH]; };      // регистратор камеры: секция [Cam:имя]; rot - поворот картинки (0..3 по 90° по часовой), общий с окном вебкамеры (ключ Rotate)
 static CamRec g_cr[16]; static int g_ncr;
 static void CamRecSync(void); static void CamRecToggle(const wchar_t *n); static void CamRecDlg(const wchar_t *n); static BOOL CamRecOn(const wchar_t *n);
 static wchar_t g_cfgCamDev[80]; static int g_cfgCamW, g_cfgCamH, g_cfgWin[4];   // [Camera] в ini: камера, разрешение, x,y,ширина,высота окна
@@ -278,6 +278,7 @@ X(L_PH_STREG, "phone.st_noreg", L"Камера не зарегистрирова
 X(L_PH_STERR, "phone.st_err", L"Камера не создана (ошибка 0x%08X)") \
 X(L_PH_STWIN, "phone.st_nowin", L"Камера недоступна (нужна Windows 11)") \
 X(L_PH_REG, "phone.register", L"Зарегистрировать камеру…") \
+X(L_PH_LAT, "phone.latency", L"Задержка на ПК: %d.%d мс (в камере ещё %d.%d)") \
 X(L_PH_REGFAIL, "phone.regfail", L"Не удалось зарегистрировать камеру (код %d)") \
 X(L_VOL_SET, "vol.set", L"Окно настройки порога…") \
 X(L_VOL_DEV, "vol.device", L"Устройство вывода") \
@@ -601,6 +602,7 @@ X(L_CAM_MSET, "cam.menu_settings", L"Настройки") \
 X(L_CAM_FULL, "cam.menu_fullscreen", L"Полный экран (F11)") \
 X(L_CAM_WND, "cam.window", L"Вебкамера") \
 X(L_CAM_MREC, "cam.menu_rec", L"Регистратор") \
+X(L_CAM_ROT, "cam.menu_rotate", L"Поворот") \
 X(L_CAM_RECON, "cam.rec_on", L"Записывать кадры") \
 X(L_CAM_RECSET, "cam.rec_set", L"Настройки регистратора…") \
 X(L_CR_TITLE, "camrec.title", L"Регистратор: %s") \
@@ -1966,6 +1968,7 @@ static void CfgCb(const wchar_t *s, const wchar_t *k, const wchar_t *v) {
         else if (!lstrcmpiW(k, L"Motion")) { c->motion = ToInt(v); if (c->motion < 0) c->motion = 0; if (c->motion > 50) c->motion = 50; }
         else if (!lstrcmpiW(k, L"SkipDark")) c->dark = ToInt(v) != 0;
         else if (!lstrcmpiW(k, L"Stamp")) c->stamp = ToInt(v) != 0;
+        else if (!lstrcmpiW(k, L"Rotate")) { int r = ToInt(v) / 90; c->rot = r < 0 ? 0 : r & 3; }
         else if (!lstrcmpiW(k, L"Dir")) lstrcpynW(c->dir, v, MAX_PATH);
         return;
     }
@@ -5016,9 +5019,9 @@ static void Reload(void) {
 /* ---------- веб-камера (DirectShow): предпросмотр в окне ---------- */
 struct CamRes { int w, h, idx; LONGLONG iv; };
 #define CAMSTYLE (WS_OVERLAPPEDWINDOW & ~WS_MAXIMIZEBOX)
-enum { CAM_DEV = 0x6000, CAM_RES = 0x6100, CAM_FULL = 0x6200, CAM_SET = 0x6300, CAM_REC = 0x6400 };
+enum { CAM_DEV = 0x6000, CAM_RES = 0x6100, CAM_FULL = 0x6200, CAM_SET = 0x6300, CAM_REC = 0x6400, CAM_ROT = 0x6500 };
 static HWND g_hwndCam;
-static HMENU g_camMenu, g_camPopDev, g_camPopRes, g_camPopSet, g_camPopRec;
+static HMENU g_camMenu, g_camPopDev, g_camPopRes, g_camPopSet, g_camPopRec, g_camPopRot, g_camPopPh;
 static IGraphBuilder *g_gb; static ICaptureGraphBuilder2 *g_cgb; static IBaseFilter *g_capf;
 static IMediaControl *g_mc; static IVideoWindow *g_vwin;
 static wchar_t g_camName[16][80];
@@ -5046,12 +5049,41 @@ static ISampleGrabber *g_sg; static IBaseFilter *g_sgf; static int g_sgW, g_sgH;
 static wchar_t g_camBusy[80];                          // камера (ключ), которую держит окно превью
 static CRITICAL_SECTION g_pvCs; static HANDLE g_pvEv; static volatile LONG g_pvWant; static BYTE *g_pvBuf; static long g_pvCap, g_pvLen;
 static void CamRecYield(const wchar_t *name);
+/* Поворот кадра RGB24 (строки по 4 байта) на rot*90° по часовой, без потерь: перестановка пикселей плитками 32x32.
+   src - кадр w x h (top: строки сверху вниз, иначе снизу вверх, как у DIB); dst - всегда сверху вниз, размер (rot нечётный: h x w), строки по 4 байта.
+   Годится и окну вебкамеры, и регистратору (и будущему оверлею камеры). */
+static void RotRgb(const BYTE *src, int w, int h, BOOL top, int rot, BYTE *dst) {
+    int ss = (w * 3 + 3) & ~3, nw = (rot & 1) ? h : w, ds = (nw * 3 + 3) & ~3;
+    for (int by = 0; by < h; by += 32) {
+        int ye = by + 32 < h ? by + 32 : h;
+        for (int bx = 0; bx < w; bx += 32) {
+            int xe = bx + 32 < w ? bx + 32 : w;
+            for (int y = by; y < ye; y++) {
+                const BYTE *sr = src + (size_t)(top ? y : h - 1 - y) * ss;
+                if (rot == 1) { BYTE *d = dst + (size_t)bx * ds + (size_t)(h - 1 - y) * 3; for (int x = bx; x < xe; x++, d += ds) { const BYTE *p = sr + x * 3; d[0] = p[0]; d[1] = p[1]; d[2] = p[2]; } }
+                else if (rot == 3) { BYTE *d = dst + (size_t)(w - 1 - bx) * ds + (size_t)y * 3; for (int x = bx; x < xe; x++, d -= ds) { const BYTE *p = sr + x * 3; d[0] = p[0]; d[1] = p[1]; d[2] = p[2]; } }
+                else { BYTE *d = dst + (size_t)(h - 1 - y) * ds + (size_t)(w - 1 - bx) * 3; for (int x = bx; x < xe; x++, d -= 3) { const BYTE *p = sr + x * 3; d[0] = p[0]; d[1] = p[1]; d[2] = p[2]; } }
+            }
+        }
+    }
+}
+static volatile LONG g_camRot;                          // поворот картинки в окне вебкамеры (0..3); свой для каждой камеры (ini [Cam:имя] Rotate)
+static BYTE *g_rotBuf; static long g_rotCap; static int g_rotW, g_rotH;     // повёрнутый кадр для показа (под g_pvCs), сверху вниз
 struct FrameCb : public ISampleGrabberCB {
     STDMETHODIMP QueryInterface(REFIID r, void **p) { if (IsEqualIID(r, IID_IUnknown) || IsEqualIID(r, IID_ISampleGrabberCB)) { *p = this; return S_OK; } *p = NULL; return E_NOINTERFACE; }
     STDMETHODIMP_(ULONG) AddRef() { return 2; }
     STDMETHODIMP_(ULONG) Release() { return 1; }
     STDMETHODIMP SampleCB(double, IMediaSample *) { return S_OK; }
     STDMETHODIMP BufferCB(double, BYTE *b, long n) {
+        LONG rot = g_camRot;
+        if (rot && n > 0 && g_sgW > 0 && g_sgH > 0 && (long)((g_sgW * 3 + 3) & ~3) * g_sgH <= n) {     // поворот для показа: в потоке графа, окну остаётся только вывести
+            long need = (long)(((((rot & 1) ? g_sgH : g_sgW) * 3 + 3) & ~3)) * ((rot & 1) ? g_sgW : g_sgH);
+            EnterCriticalSection(&g_pvCs);
+            if (need > g_rotCap) { Free(g_rotBuf); g_rotBuf = (BYTE *)Alloc(need); g_rotCap = g_rotBuf ? need : 0; }
+            if (g_rotBuf) { RotRgb(b, g_sgW, g_sgH, g_sgTop, rot, g_rotBuf); g_rotW = (rot & 1) ? g_sgH : g_sgW; g_rotH = (rot & 1) ? g_sgW : g_sgH; }
+            LeaveCriticalSection(&g_pvCs);
+            if (g_hwndCam) InvalidateRect(g_hwndCam, NULL, FALSE);
+        }
         if (!g_pvWant || n <= 0) return S_OK;
         EnterCriticalSection(&g_pvCs);
         if (n > g_pvCap) { Free(g_pvBuf); g_pvBuf = (BYTE *)Alloc(n); g_pvCap = g_pvBuf ? n : 0; }
@@ -5100,7 +5132,7 @@ static void CamStop(void) {
     if (g_capf) { g_capf->Release(); g_capf = NULL; }
     if (g_sg) { g_sg->SetCallback(NULL, 1); g_sg->Release(); g_sg = NULL; }
     if (g_sgf) { g_sgf->Release(); g_sgf = NULL; }
-    g_pvWant = 0; g_sgW = g_sgH = 0; g_camBusy[0] = 0;
+    g_pvWant = 0; g_sgW = g_sgH = 0; g_camBusy[0] = 0; g_camRot = 0;
     g_vidW = g_vidH = 0;
 }
 static IAMStreamConfig *CamCfg(void) {
@@ -5147,12 +5179,39 @@ static void CamSetFmt(int ri) {
     }
     c->Release();
 }
+static int CamVW(void) { return (g_camRot & 1) ? g_vidH : g_vidW; }      // размер картинки с учётом поворота (при 90/270 пропорции меняются)
+static int CamVH(void) { return (g_camRot & 1) ? g_vidW : g_vidH; }
+static RECT g_camPic;                    // где в окне картинка
 static void CamLayout(void) {            // картинка по центру окна с сохранением пропорций, по бокам чёрное
     if (!g_vwin || g_vidW <= 0 || g_vidH <= 0) return;
     RECT c; GetClientRect(g_hwndCam, &c);
-    int w = c.right, h = c.bottom;
-    if (MulDiv(w, g_vidH, g_vidW) > h) w = MulDiv(h, g_vidW, g_vidH); else h = MulDiv(w, g_vidH, g_vidW);
-    g_vwin->SetWindowPosition((c.right - w) / 2, (c.bottom - h) / 2, w, h);
+    int vw = CamVW(), vh = CamVH(), w = c.right, h = c.bottom;
+    if (MulDiv(w, vh, vw) > h) w = MulDiv(h, vw, vh); else h = MulDiv(w, vh, vw);
+    g_camPic.left = (c.right - w) / 2; g_camPic.top = (c.bottom - h) / 2; g_camPic.right = g_camPic.left + w; g_camPic.bottom = g_camPic.top + h;
+    if (!g_camRot) g_vwin->SetWindowPosition(g_camPic.left, g_camPic.top, w, h);
+}
+static void CamApplyRot(int r) {         // 0: показывает рендерер графа; иначе его окно скрыто, а повёрнутый кадр рисует само окно (WM_PAINT)
+    if (!g_sg) r = 0;                    // без SampleGrabber кадров для поворота нет
+    EnterCriticalSection(&g_pvCs); g_rotW = g_rotH = 0; LeaveCriticalSection(&g_pvCs);
+    g_camRot = r;
+    if (g_vwin) g_vwin->put_Visible(r ? OAFALSE : OATRUE);
+    CamLayout();
+    if (g_hwndCam) InvalidateRect(g_hwndCam, NULL, TRUE);
+}
+static void CamPaintRot(HDC dc) {
+    RECT c; GetClientRect(g_hwndCam, &c); RECT p = g_camPic;
+    HBRUSH k = (HBRUSH)GetStockObject(BLACK_BRUSH);
+    EnterCriticalSection(&g_pvCs);
+    if (g_rotBuf && g_rotW > 0 && g_rotH > 0 && p.right > p.left) {
+        BITMAPINFOHEADER bi; memset(&bi, 0, sizeof bi); bi.biSize = sizeof bi; bi.biWidth = g_rotW; bi.biHeight = -g_rotH; bi.biPlanes = 1; bi.biBitCount = 24;
+        SetStretchBltMode(dc, HALFTONE); SetBrushOrgEx(dc, 0, 0, NULL);
+        StretchDIBits(dc, p.left, p.top, p.right - p.left, p.bottom - p.top, 0, 0, g_rotW, g_rotH, g_rotBuf, (const BITMAPINFO *)&bi, DIB_RGB_COLORS, SRCCOPY);
+    } else FillRect(dc, &p, k);
+    LeaveCriticalSection(&g_pvCs);
+    RECT r = {0, 0, c.right, p.top}; FillRect(dc, &r, k);                     // поля вокруг картинки
+    r.top = p.bottom; r.bottom = c.bottom; FillRect(dc, &r, k);
+    r.top = p.top; r.bottom = p.bottom; r.right = p.left; FillRect(dc, &r, k);
+    r.left = p.right; r.right = c.right; FillRect(dc, &r, k);
 }
 static void CamMenuBuild(void) {
     while (GetMenuItemCount(g_camPopDev) > 0) DeleteMenu(g_camPopDev, 0, MF_BYPOSITION);
@@ -5165,13 +5224,19 @@ static void CamMenuBuild(void) {
         AppendMenuW(g_camPopRes, MF_STRING, CAM_RES + i, t);
     }
     if (g_nres) CheckMenuRadioItem(g_camPopRes, 0, g_nres - 1, g_curRes, MF_BYPOSITION);
-    while (GetMenuItemCount(g_camPopSet) > 0) DeleteMenu(g_camPopSet, 0, MF_BYPOSITION);
+    while (GetMenuItemCount(g_camPopSet) > 0) RemoveMenu(g_camPopSet, 0, MF_BYPOSITION);      // подменю (поворот, камера телефона) не уничтожать
     const wchar_t *sn[4] = {Tr(L_CAM_P0), Tr(L_CAM_P1), Tr(L_CAM_P2), Tr(L_CAM_P3)};
     for (int k = 0; k < 4; k++) {
         IUnknown *o = CamObj(k);
         AppendMenuW(g_camPopSet, o ? MF_STRING : MF_STRING | MF_GRAYED, CAM_SET + k, sn[k]);
         if (o) o->Release();
     }
+    AppendMenuW(g_camPopSet, MF_SEPARATOR, 0, NULL);
+    while (GetMenuItemCount(g_camPopRot) > 0) DeleteMenu(g_camPopRot, 0, MF_BYPOSITION);
+    for (int k = 0; k < 4; k++) { wchar_t t[8]; wsprintfW(t, L"%d°", k * 90); AppendMenuW(g_camPopRot, MF_STRING | (g_sg ? 0 : MF_GRAYED), CAM_ROT + k, t); }
+    CheckMenuRadioItem(g_camPopRot, 0, 3, g_camRot, MF_BYPOSITION);
+    AppendMenuW(g_camPopSet, MF_POPUP, (UINT_PTR)g_camPopRot, Tr(L_CAM_ROT));
+    AppendMenuW(g_camPopSet, MF_POPUP, (UINT_PTR)g_camPopPh, Tr(L_TRAY_PHONE));
     while (GetMenuItemCount(g_camPopRec) > 0) DeleteMenu(g_camPopRec, 0, MF_BYPOSITION);
     if (g_curDev < g_ncam) {
         AppendMenuW(g_camPopRec, MF_STRING | (CamRecOn(g_camName[g_curDev]) ? MF_CHECKED : 0), CAM_REC, Tr(L_CAM_RECON));
@@ -5265,6 +5330,7 @@ static BOOL CamStart(int dev, int ri) {
     g_vwin->put_WindowStyle(WS_CHILD | WS_CLIPSIBLINGS | WS_CLIPCHILDREN);
     CamLayout();
     g_vwin->put_Visible(OATRUE);
+    { CamRec *cr = CrGet(g_camName[dev], FALSE); CamApplyRot(cr ? cr->rot : 0); }     // поворот этой камеры из ini
     g_mc->Run();
     CrKey(g_camName[dev], g_camBusy);
     wchar_t t[120]; wsprintfW(t, Tr(L_CAM_TITLE), g_camName[dev]); SetWindowTextW(g_hwndCam, t);
@@ -5284,11 +5350,11 @@ static void CamSizeWindow(BOOL center) {      // родной размер ка�
     HMONITOR mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
     if (!center) mon = MonitorFromWindow(g_hwndCam, MONITOR_DEFAULTTONEAREST);
     int dw, dh, mcw, mch; CamLimits(mon, &dw, &dh, &mcw, &mch);
-    int cw = g_vidW, ch = g_vidH;
+    int vw = CamVW(), vh = CamVH(), cw = vw, ch = vh;
     BOOL saved = center && g_cfgWin[2] > dw;     // при открытии - размер и место из ini
-    if (saved) { cw = g_cfgWin[2] - dw; ch = MulDiv(cw, g_vidH, g_vidW); }
-    if (cw > mcw) { cw = mcw; ch = MulDiv(cw, g_vidH, g_vidW); }
-    if (ch > mch) { ch = mch; cw = MulDiv(ch, g_vidW, g_vidH); }
+    if (saved) { cw = g_cfgWin[2] - dw; ch = MulDiv(cw, vh, vw); }
+    if (cw > mcw) { cw = mcw; ch = MulDiv(cw, vh, vw); }
+    if (ch > mch) { ch = mch; cw = MulDiv(ch, vw, vh); }
     int W = cw + dw, H = ch + dh;
     RECT sr = {g_cfgWin[0], g_cfgWin[1], g_cfgWin[0] + W, g_cfgWin[1] + H};
     if (saved && MonitorFromRect(&sr, MONITOR_DEFAULTTONULL))
@@ -5337,6 +5403,14 @@ static LRESULT CALLBACK CamProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (id >= CAM_DEV && id < CAM_DEV + 16) { if (CamStart(id - CAM_DEV, 0)) CamSizeWindow(FALSE); CamMenuBuild(); }
         else if (id >= CAM_RES && id < CAM_RES + 64) { if (CamStart(g_curDev, id - CAM_RES)) CamSizeWindow(FALSE); CamMenuBuild(); }
         else if (id >= CAM_SET && id < CAM_SET + 4) { CamProps(id - CAM_SET); CamSizeWindow(FALSE); CamMenuBuild(); }
+        else if (id >= CAM_ROT && id < CAM_ROT + 4 && g_curDev < g_ncam) {      // поворот: на лету, запоминается для этой камеры
+            int r = id - CAM_ROT; CamRec *cr = CrGet(g_camName[g_curDev], TRUE);
+            if (cr && g_sg) {
+                cr->rot = r; wchar_t s[80] = L"Cam:", v[8]; Cat(s, 80, cr->name); wsprintfW(v, L"%d", r * 90); IniSet(s, L"Rotate", v);
+                CamApplyRot(r); CamSizeWindow(FALSE); CamMenuBuild();
+            }
+        }
+        else if (id >= 780 && id < 790) PhMenuCmd(id);                               // подменю «Камера телефона»
         else if (id == CAM_FULL) CamFull(!g_camFull);
         else if (id == CAM_REC && g_curDev < g_ncam) { CamRecToggle(g_camName[g_curDev]); CamMenuBuild(); }
         else if (id == CAM_REC + 1 && g_curDev < g_ncam) CamRecDlg(g_camName[g_curDev]);
@@ -5346,6 +5420,12 @@ static LRESULT CALLBACK CamProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (w == VK_F11) CamFull(!g_camFull); else if (w == VK_ESCAPE) CamFull(FALSE);
         return 0;
     case WM_SIZE: CamLayout(); return 0;
+    case WM_INITMENUPOPUP:
+        if ((HMENU)w == g_camPopPh) PhMenuFill(g_camPopPh);                          // статус камеры телефона - свежий при каждом открытии
+        break;
+    case WM_PAINT:
+        if (g_camRot) { PAINTSTRUCT ps; HDC dc = BeginPaint(h, &ps); CamPaintRot(dc); EndPaint(h, &ps); return 0; }
+        break;
     case WM_ERASEBKGND: { RECT r; GetClientRect(h, &r); FillRect((HDC)w, &r, (HBRUSH)GetStockObject(BLACK_BRUSH)); return 1; }
     case WM_GETMINMAXINFO:
         if (!g_camFull) {
@@ -5361,9 +5441,10 @@ static LRESULT CALLBACK CamProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             int dw = wr.right - wr.left - cr.right, dh = wr.bottom - wr.top - cr.bottom, a, b, mcw, mch;
             CamLimits(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &a, &b, &mcw, &mch);
             int cw = r->right - r->left - dw, ch = r->bottom - r->top - dh;
-            if (w == WMSZ_TOP || w == WMSZ_BOTTOM) cw = MulDiv(ch, g_vidW, g_vidH); else ch = MulDiv(cw, g_vidH, g_vidW);
-            if (cw > mcw) { cw = mcw; ch = MulDiv(cw, g_vidH, g_vidW); }
-            if (ch > mch) { ch = mch; cw = MulDiv(ch, g_vidW, g_vidH); }
+            int vw = CamVW(), vh = CamVH();
+            if (w == WMSZ_TOP || w == WMSZ_BOTTOM) cw = MulDiv(ch, vw, vh); else ch = MulDiv(cw, vh, vw);
+            if (cw > mcw) { cw = mcw; ch = MulDiv(cw, vh, vw); }
+            if (ch > mch) { ch = mch; cw = MulDiv(ch, vw, vh); }
             if (w == WMSZ_LEFT || w == WMSZ_TOPLEFT || w == WMSZ_BOTTOMLEFT) r->left = r->right - (cw + dw); else r->right = r->left + cw + dw;
             if (w == WMSZ_TOP || w == WMSZ_TOPLEFT || w == WMSZ_TOPRIGHT) r->top = r->bottom - (ch + dh); else r->bottom = r->top + ch + dh;
             return TRUE;
@@ -5383,7 +5464,7 @@ static void CamOpen(void) {
     g_ncam = CamEnum(-1, NULL);
     if (!g_ncam) { Toast(Tr(L_CAM_NONE)); return; }
     RegClass(L"DKCam", CamProc, 0);
-    g_camMenu = CreateMenu(); g_camPopDev = CreatePopupMenu(); g_camPopRes = CreatePopupMenu(); g_camPopSet = CreatePopupMenu(); g_camPopRec = CreatePopupMenu();
+    g_camMenu = CreateMenu(); g_camPopDev = CreatePopupMenu(); g_camPopRes = CreatePopupMenu(); g_camPopSet = CreatePopupMenu(); g_camPopRec = CreatePopupMenu(); g_camPopRot = CreatePopupMenu(); g_camPopPh = CreatePopupMenu();
     AppendMenuW(g_camMenu, MF_POPUP, (UINT_PTR)g_camPopDev, Tr(L_CAM_MCAM));
     AppendMenuW(g_camMenu, MF_POPUP, (UINT_PTR)g_camPopRes, Tr(L_CAM_MRES));
     AppendMenuW(g_camMenu, MF_POPUP, (UINT_PTR)g_camPopSet, Tr(L_CAM_MSET));
@@ -5654,6 +5735,11 @@ static DWORD WINAPI Worker(LPVOID) {
                 else {
                     if (!s->open) { if (GrabOpen(c->name, &s->g)) { s->open = TRUE; fresh = TRUE; } }
                     if (s->open) { b = GrabFrame(&s->g, fresh, &w, &h, &top); if (!keep || !b) { GrabClose(&s->g); s->open = FALSE; } }
+                }
+                if (b && c->rot) {                                                     // поворот камеры (Rotate) - и в записанных кадрах
+                    int nw = (c->rot & 1) ? h : w, nh = (c->rot & 1) ? w : h;
+                    BYTE *rb = (BYTE *)Alloc((size_t)((nw * 3 + 3) & ~3) * nh);
+                    if (rb) { RotRgb(b, w, h, top, c->rot, rb); Free(b); b = rb; w = nw; h = nh; top = TRUE; }
                 }
                 DWORD t = GetTickCount();
                 s->armed = TRUE;
@@ -10392,7 +10478,10 @@ static int *xmY, *xmU; static int xmFw, xmSw;
 static unsigned long long geom[VCAM_NBUF];
 static void Fill8(BYTE *d, size_t n, BYTE v) { UINT64 q = 0x0101010101010101ull * v; size_t i = 0; for (; i + 8 <= n; i += 8) *(UINT64 *)(d + i) = q; for (; i < n; i++) d[i] = v; }
 static void Copy8(BYTE *d, const BYTE *s, size_t n) { size_t i = 0; for (; i + 8 <= n; i += 8) *(UINT64 *)(d + i) = *(const UINT64 *)(s + i); for (; i < n; i++) d[i] = s[i]; }
+static LONGLONG qf, tRecv, latDec, latPub, latDecMax; static int latN;                // замер: tRecv - пакет получен; latDec - получен -> кадр из декодера; latPub - публикация (QPC-тики, сумма за секунду)
+static LONGLONG Qpc(void) { LARGE_INTEGER q; QueryPerformanceCounter(&q); return q.QuadPart; }
 static void Publish(const BYTE *base, int pitch, int alH, int sw, int sh) {
+    LONGLONG q1 = Qpc();
     int dw = (int)shm->camW, dh = (int)shm->camH;
     if (dw < 64 || dh < 64 || dw > VCAM_MAXW || dh > VCAM_MAXH || ((dw | dh) & 1)) { dw = 1920; dh = 1080; }
     int fw, fh;
@@ -10424,9 +10513,11 @@ static void Publish(const BYTE *base, int pitch, int alH, int sw, int sh) {
         }
     }
     MemoryBarrier();
-    b->stamp = GetTickCount64();
+    LONGLONG q2 = Qpc();
+    b->stamp = GetTickCount64(); b->qpc = (unsigned long long)q2;
     InterlockedIncrement(&b->gen);                                                   // чётное: кадр готов
     shm->last = i; InterlockedIncrement(&shm->seq);
+    if (tRecv) { LONGLONG d = q1 - tRecv; latDec += d; if (d > latDecMax) latDecMax = d; latPub += q2 - q1; latN++; }
 }
 
 /* ---- декодер H.264 (Media Foundation, низкая задержка, вывод NV12) ---- */
@@ -10586,6 +10677,7 @@ static BOOL Session(void) {                                                     
             if (len > (UINT32)kPktMax) { why = L"пакет слишком большой"; break; }
             if (len && RecvAll(pkt, (int)len) != 1) { why = L"обрыв данных пакета"; break; }
             if (!Alive()) { why = L"камеру закрыли"; break; }
+            tRecv = Qpc();
             PollVert();
             LONGLONG ts = ((LONGLONG)Be32(ph) << 32 | Be32(ph + 4)) * 10;
             if (fl & 1) { prmN = len < sizeof prm ? (int)len : 0; if (prmN) Copy8(prm, pkt, prmN); continue; }   // SPS/PPS: прицепим к ключевому кадру
@@ -10596,7 +10688,16 @@ static BOOL Session(void) {                                                     
             if (dc.bad) { why = L"ошибка декодера"; break; }
             cnt += dc.frames - before;
             DWORD now = GetTickCount();
-            if (now - t0 >= 1000) { stFps = (cnt * 1000 + (int)(now - t0) / 2) / (int)(now - t0); cnt = 0; t0 = now; }
+            if (now - t0 >= 1000) {
+                stFps = (cnt * 1000 + (int)(now - t0) / 2) / (int)(now - t0); cnt = 0; t0 = now;
+                if (!qf) { LARGE_INTEGER f; QueryPerformanceFrequency(&f); qf = f.QuadPart; }
+                if (latN && shm) {                                                    // задержка на ПК за секунду, в 0.1 мс
+                    unsigned a = (unsigned)(latDec * 10000 / qf / latN), m = (unsigned)(latDecMax * 10000 / qf), p = (unsigned)(latPub * 10000 / qf / latN);
+                    shm->decAvg10 = a; shm->decMax10 = m; shm->pubAvg10 = p;
+                    Log(L"Phone: задержка: приём->кадр из декодера %u.%u мс (макс %u.%u), публикация %u.%u мс; в DLL возраст кадра %u.%u мс (макс %u.%u)", a / 10, a % 10, m / 10, m % 10, p / 10, p % 10, (UINT)shm->ageAvg10 / 10, (UINT)shm->ageAvg10 % 10, (UINT)shm->ageMax10 / 10, (UINT)shm->ageMax10 % 10);
+                }
+                latDec = latPub = latDecMax = 0; latN = 0;
+            }
         }
         Log(L"Phone: сеанс закончен: %s", why);
     }
@@ -10714,8 +10815,9 @@ static void Sync(void) {
     if (g_phOnNow && g_phCamNow && !cth && cEvt) { cStop = 0; cth = CreateThread(NULL, 0, CamWorker, NULL, 0, NULL); }   // поток живёт до выхода и сам следит за настройкой
     else if (cth) SetEvent(cEvt);
 }
-static HMENU Menu(void) {
-    HMENU m = CreatePopupMenu(); wchar_t t[120];
+static void Fill(HMENU m) {                                                           // содержимое подменю «Камера телефона» (меню «Настройки» окна вебкамеры)
+    while (GetMenuItemCount(m) > 0) DeleteMenu(m, 0, MF_BYPOSITION);
+    wchar_t t[120];
     AppendMenuW(m, MF_STRING | (g_phVert ? MF_CHECKED : 0), 780, Tr(L_PH_VERT));
     LONG s = stSt, c = cSt;
     if (c == 2) lstrcpynW(t, Tr(L_PH_STREG), 120);
@@ -10723,8 +10825,12 @@ static HMENU Menu(void) {
     else if (c == 4) lstrcpynW(t, Tr(L_PH_STWIN), 120);
     else if (s == 3) wsprintfW(t, Tr(L_PH_ST3), (int)stW, (int)stH, (int)stFps); else lstrcpynW(t, Tr(s == 0 ? L_PH_ST0 : s == 1 ? L_PH_ST1 : L_PH_ST2), 120);
     AppendMenuW(m, MF_STRING | MF_GRAYED, 781, t);
+    if (c != 2 && c != 3 && c != 4 && s == 3 && shm && shm->decAvg10) {                // замер задержки: приём -> публикация (DKeys) и возраст кадра при выдаче (DLL)
+        UINT d = shm->decAvg10 + shm->pubAvg10, a = shm->ageAvg10;
+        wsprintfW(t, Tr(L_PH_LAT), (int)(d / 10), (int)(d % 10), (int)(a / 10), (int)(a % 10));
+        AppendMenuW(m, MF_STRING | MF_GRAYED, 783, t);
+    }
     if (c == 2 || c == 3) AppendMenuW(m, MF_STRING | (regBusy ? MF_GRAYED : 0), 782, Tr(L_PH_REG));
-    return m;
 }
 static void Cmd(int c) {
     if (c == 780) { LONG v = !g_phVert; InterlockedExchange(&g_phVert, v); IniSet(L"Phone", L"Vertical", v ? L"1" : L"0"); Log(L"Phone: вертикально = %d", (int)v); }
@@ -10736,6 +10842,8 @@ static void Cmd(int c) {
 }   // namespace PhoneNs
 static void PhSync(void) { PhoneNs::Sync(); }
 static void PhVertToggle(void) { PhoneNs::Cmd(780); }
+static void PhMenuFill(HMENU m) { PhoneNs::Fill(m); }
+static void PhMenuCmd(int c) { PhoneNs::Cmd(c); }
 
 static int g_nav[8], g_navN;                                  // путь к пункту: номера (без разделителей) по уровням
 static BOOL FindPath(HMENU m, UINT id, int depth) {            // ищет пункт id в дереве меню
@@ -12602,13 +12710,12 @@ static BOOL KeepAll(int) { return TRUE; }
 static BOOL KeepNone(int) { return FALSE; }
 static BOOL RecKeep(int c) { return c >= 1090 ? TRUE : c >= 300 ? (c - 300) % 8 < 4 : c != 25 && c != 61 && c != 63 && c != 68; }   // папки и окно настройки оверлеев - закрыть меню
 static BOOL VolKeep(int c) { return c != 601; }
-static BOOL PhKeep(int c) { return c == 780; }                         // «Вертикально» - меню открывается снова; регистрация камеры - закрыть
 static BOOL TmKeep(int) { return FALSE; }
 static void HidCmd(int c) { ShowHidden(c - 200); }
 static const struct MenuMod { int lo, hi; void (*cmd)(int); BOOL (*keep)(int); } kMenuMods[] = {
     {20, 69, RecNs::Cmd, RecKeep}, {300, 500, RecNs::Cmd, RecKeep}, {1090, 1280, RecNs::Cmd, RecKeep},                // запись: настройки, микрофоны 30..47, мониторы 50..57, оверлеи
     {200, 232, HidCmd, KeepNone}, {1000, 1064, QrCmd, KeepNone},          // скрытые окна; быстрый запуск ([QuickRun], до 64)                                                   // скрытые окна (g_hid[32])
-    {600, 700, VolNs::Cmd, VolKeep}, {700, 760, DupNs::Cmd, KeepAll}, {780, 790, PhoneNs::Cmd, PhKeep},
+    {600, 700, VolNs::Cmd, VolKeep}, {700, 760, DupNs::Cmd, KeepAll},
     {899, 964, SchCmd, KeepAll}, {TM_ID, TM_ID + 80, TmCommand, TmKeep},
 };
 static void TrayMenuAt(POINT pt, int again);
@@ -12634,7 +12741,6 @@ static void TrayMenuAt(POINT pt, int again) {
     AppendMenuW(m, MF_SEPARATOR, 0, NULL);
     AppendMenuW(m, MF_POPUP | (g_vOn ? MF_CHECKED : 0), (UINT_PTR)VolNs::Menu(), Tr(L_TRAY_VOL));
     AppendMenuW(m, MF_POPUP | (g_dOn ? MF_CHECKED : 0), (UINT_PTR)DupNs::Menu(), Tr(L_TRAY_DUP));
-    AppendMenuW(m, MF_POPUP | (PhoneNs::stSt == 3 ? MF_CHECKED : 0), (UINT_PTR)PhoneNs::Menu(), Tr(L_TRAY_PHONE));
     AppendMenuW(m, MF_POPUP | (TmAnyActive() ? MF_CHECKED : 0), (UINT_PTR)TmMenu(0), Tr(L_TRAY_TIMER));
     AddHk(m, MF_STRING, 73, Tr(L_TRAY_CAL), A_CALENDAR);
     AppendMenuW(m, MF_SEPARATOR, 0, NULL);

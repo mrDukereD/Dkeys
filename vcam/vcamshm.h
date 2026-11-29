@@ -13,7 +13,7 @@
 // SDDL: полный доступ SYSTEM и администраторам, LOCAL SERVICE; чтение и запись - интерактивным пользователям
 #define VCAM_SHM_SDDL  L"D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;LS)(A;;GRGW;;;IU)"
 #define VCAM_MAGIC     0x43564B44u          // "DKVC"
-#define VCAM_VERSION   1
+#define VCAM_VERSION   2
 #define VCAM_HDR       4096
 #define VCAM_MAXW      1920
 #define VCAM_MAXH      1080
@@ -28,6 +28,7 @@ struct VcamBuf
     volatile long gen;                      // нечётное - идёт запись
     unsigned int w, h;                      // размер кадра в буфере
     unsigned long long stamp;               // GetTickCount64() в момент публикации
+    unsigned long long qpc;                 // QueryPerformanceCounter в момент готовности кадра (для замера возраста в DLL)
 };
 
 struct VcamShm
@@ -39,5 +40,8 @@ struct VcamShm
     volatile unsigned long long hb;         // DLL: GetTickCount64() на каждом выданном кадре (и при Start)
     volatile long last;                     // DKeys: индекс последнего опубликованного буфера
     volatile long seq;                      // DKeys: счётчик опубликованных кадров
+    // замеры задержки (в 0.1 мс; обновляются раз в секунду). DKeys: приём пакета -> кадр из декодера, публикация; DLL: возраст кадра при выдаче Frame Server
+    volatile unsigned int decAvg10, decMax10, pubAvg10;     // DKeys
+    volatile unsigned int ageAvg10, ageMax10, ageDup;       // DLL: средний/максимальный возраст кадра при выдаче; ageDup - сколько выдач из последних ~30 были повтором прежнего кадра
     VcamBuf b[VCAM_NBUF];
 };

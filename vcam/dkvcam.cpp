@@ -120,7 +120,7 @@ static void ShmSetOpen(int open, UINT w, UINT h)
 }
 
 // Последний опубликованный кадр DKeys нужного размера и не старше VCAM_STALE_MS -> buf; иначе false.
-static bool ShmRead(int w, int h, BYTE *buf)
+static bool ShmRead(int w, int h, BYTE *buf, unsigned long long *qpc)
 {
     VcamShm *s = g_shm;
     if (!s || s->magic != VCAM_MAGIC) return false;
@@ -136,9 +136,10 @@ static bool ShmRead(int w, int h, BYTE *buf)
         MemoryBarrier();
         unsigned long long st = b->stamp;
         if (b->w != (UINT)w || b->h != (UINT)h || st == 0 || GetTickCount64() - st > VCAM_STALE_MS) return false;
+        unsigned long long q = b->qpc;
         Copy8(buf, (const BYTE *)s + VCAM_HDR + (size_t)i * VCAM_BUFSZ, sz);
         MemoryBarrier();
-        if (b->gen == g1) return true;
+        if (b->gen == g1) { *qpc = q; return true; }
     }
     return false;
 }
@@ -259,10 +260,11 @@ static const BYTE *GenFrame(Gen *g, UINT64 n)
 
 // Функция "дай кадр": заполняет buf (NV12, размер w x h, шаг w) и возвращает true.
 // ts - метка времени кадра (100 нс, база MFGetSystemTime). Будущая версия: брать из общей памяти DKeys.
-static bool GetFrame(Gen *g, UINT64 n, BYTE *buf, LONGLONG *ts)
+static bool GetFrame(Gen *g, UINT64 n, BYTE *buf, LONGLONG *ts, unsigned long long *qpc)
 {
     if (g_shm) g_shm->hb = GetTickCount64();
-    if (!ShmRead(g->w, g->h, buf))
+    *qpc = 0;
+    if (!ShmRead(g->w, g->h, buf, qpc))
     {
         const BYTE *f = GenFrame(g, n);
         size_t ysz = (size_t)g->w * g->h, tot = ysz * 3 / 2;
@@ -271,6 +273,41 @@ static bool GetFrame(Gen *g, UINT64 n, BYTE *buf, LONGLONG *ts)
     }
     *ts = MFGetSystemTime();
     return true;
+}
+
+
+// Замер возраста кадра: от готовности в DKeys (QPC) до выдачи Frame Server; раз в секунду - в общую память (и в журнал).
+static LONGLONG g_qf;
+static unsigned long long g_aSum, g_aMax, g_aN, g_aDup, g_aLastQ; static DWORD g_aT0;
+static void AgeStat(unsigned long long fq)
+{
+    if (!g_qf) { LARGE_INTEGER f; QueryPerformanceFrequency(&f); g_qf = f.QuadPart; }
+    if (fq)
+    {
+        LARGE_INTEGER n; QueryPerformanceCounter(&n);
+        unsigned long long a = (unsigned long long)(n.QuadPart - (LONGLONG)fq) * 10000 / g_qf;     // 0.1 мс
+        g_aSum += a; if (a > g_aMax) g_aMax = a; g_aN++;
+        if (fq == g_aLastQ) g_aDup++;
+        g_aLastQ = fq;
+    }
+    DWORD t = GetTickCount();
+    if (!g_aT0) g_aT0 = t;
+    if (t - g_aT0 >= 1000)
+    {
+        if (g_shm && g_aN) { g_shm->ageAvg10 = (unsigned int)(g_aSum / g_aN); g_shm->ageMax10 = (unsigned int)g_aMax; g_shm->ageDup = (unsigned int)g_aDup; }
+        else if (g_shm) { g_shm->ageAvg10 = g_shm->ageMax10 = g_shm->ageDup = 0; }
+        if (g_aN) Log(L"Возраст кадра при выдаче: средний %u.%u мс, макс %u.%u мс, повторов %u из %u", (UINT)(g_aSum / g_aN / 10), (UINT)(g_aSum / g_aN % 10), (UINT)(g_aMax / 10), (UINT)(g_aMax % 10), (UINT)g_aDup, (UINT)g_aN);
+        g_aSum = g_aMax = g_aN = g_aDup = 0; g_aT0 = t;
+    }
+}
+// кадры от DKeys идут (последний свежий)? тогда выдаём по их приходу, а не по своим 30 тактам
+static bool ShmLive()
+{
+    VcamShm *s = g_shm;
+    if (!s || s->magic != VCAM_MAGIC) return false;
+    long i = s->last; if (i < 0 || i >= VCAM_NBUF) return false;
+    unsigned long long st = s->b[i].stamp;
+    return st != 0 && GetTickCount64() - st <= VCAM_STALE_MS;
 }
 
 // ================================================================ MediaStream
@@ -505,14 +542,28 @@ void MediaStream::Run()
     HANDLE tm = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
     if (!tm) tm = CreateWaitableTimerW(NULL, FALSE, NULL);
     LONGLONG next = MFGetSystemTime();
-    UINT64 n = 0;
+    UINT64 n = 0; long lastSeq = -1;
     for (;;)
     {
         HANDLE hw[2] = { hStop, hTok };
         if (WaitForMultipleObjects(2, hw, FALSE, INFINITE) == WAIT_OBJECT_0) break;
-        // дождаться момента кадра
+        // дождаться момента кадра. Кадры DKeys идут - ждём нового (seq), опрос 1 мс; не пришёл за 2 периода - повтор прежнего.
+        // Иначе (нет сигнала) - свои 30 тактов. Так кадр не ждёт в среднем полпериода своего такта.
         LONGLONG now = MFGetSystemTime();
-        if (now + 20000 < next)
+        if (ShmLive())
+        {
+            bool stop = false;
+            while (g_shm->seq == lastSeq && MFGetSystemTime() - now < 2 * dur)
+            {
+                LARGE_INTEGER due; due.QuadPart = -10000;
+                SetWaitableTimer(tm, &due, 0, NULL, NULL, FALSE);
+                HANDLE h2[2] = { hStop, tm };
+                if (WaitForMultipleObjects(2, h2, FALSE, INFINITE) == WAIT_OBJECT_0) { stop = true; break; }
+            }
+            if (stop) break;
+            next = MFGetSystemTime() + dur;
+        }
+        else if (now + 20000 < next)
         {
             LARGE_INTEGER due; due.QuadPart = -(next - now);
             SetWaitableTimer(tm, &due, 0, NULL, NULL, FALSE);
@@ -543,7 +594,10 @@ void MediaStream::Run()
             if (SUCCEEDED(mb->Lock(&p, &mx, &cur)))
             {
                 LONGLONG ts = 0;
-                GetFrame(&gen, n, p, &ts);
+                unsigned long long fq = 0;
+                GetFrame(&gen, n, p, &ts, &fq);
+                lastSeq = g_shm ? g_shm->seq : -1;
+                AgeStat(fq);
                 mb->Unlock();
                 mb->SetCurrentLength(sz);
                 sm->AddBuffer(mb);
