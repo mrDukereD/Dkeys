@@ -269,7 +269,8 @@ X(L_DUP_TOASTON, "dup.toast_on", L"Дублирование звука: вклю
 X(L_DUP_TOASTOFF, "dup.toast_off", L"Дублирование звука: выключено") \
 X(L_DUP_NODST,"dup.nodst", L"Выберите приёмник в меню «Дублирование звука»") \
 X(L_TRAY_PHONE, "tray.phone", L"Камера телефона") \
-X(L_PH_VERT, "phone.vertical", L"Вертикально (9:16)") \
+X(L_PH_VERT, "phone.vertical2", L"Вертикально 9:16 (если камера 16:9)") \
+X(L_PH_CAM, "phone.camsize", L"Камера: %dx%d") \
 X(L_PH_ST0, "phone.st_nocam", L"Камера DKeys не создана") \
 X(L_PH_ST1, "phone.st_idle", L"Камеру не открыли") \
 X(L_PH_ST2, "phone.st_wait", L"Ждём телефон…") \
@@ -1399,7 +1400,7 @@ PowerShell=powershell.exe
 ; Camera: 1 DKeys сам создаёт виртуальную камеру «DKeys Camera» (нужны Windows 11 и dkvcam.dll рядом с exe, один раз зарегистрированная: меню «Камера телефона») | 0 не создавать
 ; (при Enabled=0 камера тоже не создаётся). Для отладки через vcam\vcamtest.exe поставьте Camera=0 или выйдите из DKeys: две камеры с одним именем мешают друг другу
 ;Camera=1
-; Vertical: 1 вертикальный холст 9:16 (картинка вписывается в кадр камеры с полями по бокам) | 0 горизонтальный 16:9
+; Vertical: 1 вертикальный холст 9:16 (при горизонтальном формате камеры вписывается в кадр с полями по бокам; при вертикальном формате камеры 1080x1920/720x1280 холст вертикальный всегда) | 0 горизонтальный 16:9
 ;Vertical=0
 ; Port: порт приложения на телефоне (adb forward tcp:Port tcp:Port)
 ;Port=28700
@@ -10483,7 +10484,7 @@ static LONGLONG Qpc(void) { LARGE_INTEGER q; QueryPerformanceCounter(&q); return
 static void Publish(const BYTE *base, int pitch, int alH, int sw, int sh) {
     LONGLONG q1 = Qpc();
     int dw = (int)shm->camW, dh = (int)shm->camH;
-    if (dw < 64 || dh < 64 || dw > VCAM_MAXW || dh > VCAM_MAXH || ((dw | dh) & 1)) { dw = 1920; dh = 1080; }
+    if (dw < 64 || dh < 64 || dw > VCAM_MAXW || dh > VCAM_MAXW || dw * dh > VCAM_MAXW * VCAM_MAXH || ((dw | dh) & 1)) { dw = 1920; dh = 1080; }
     int fw, fh;
     if ((long long)sw * dh >= (long long)sh * dw) { fw = dw; fh = (int)((long long)sh * dw / sw); } else { fh = dh; fw = (int)((long long)sw * dh / sh); }
     fw &= ~1; fh &= ~1;
@@ -10633,6 +10634,7 @@ static BOOL AdbForward(void) {                                                  
 static SOCKET sk = INVALID_SOCKET; static LONG sentV;
 static void PollVert(void) {                                                         // галочка «Вертикально» сменилась - сразу новая команда холста
     LONG v = g_phVert;
+    if (shm && shm->camH > shm->camW) v = 1;                                          // вертикальный тип камеры (1080x1920, 720x1280): холст 9:16 независимо от галочки
     if (v != sentV) { BYTE c = v ? 0x03 : 0x02; if (send(sk, (const char *)&c, 1, 0) == 1) sentV = v; }
 }
 static int RecvAll(BYTE *p, int n) {                                                 // 1 - получили, 0 - отменено (камеру закрыли и т.п.), -1 - соединение закрыто
@@ -10825,6 +10827,7 @@ static void Fill(HMENU m) {                                                     
     else if (c == 4) lstrcpynW(t, Tr(L_PH_STWIN), 120);
     else if (s == 3) wsprintfW(t, Tr(L_PH_ST3), (int)stW, (int)stH, (int)stFps); else lstrcpynW(t, Tr(s == 0 ? L_PH_ST0 : s == 1 ? L_PH_ST1 : L_PH_ST2), 120);
     AppendMenuW(m, MF_STRING | MF_GRAYED, 781, t);
+    if (s != 0 && shm && shm->camW && shm->camH) { wsprintfW(t, Tr(L_PH_CAM), (int)shm->camW, (int)shm->camH); AppendMenuW(m, MF_STRING | MF_GRAYED, 784, t); }
     if (c != 2 && c != 3 && c != 4 && s == 3 && shm && shm->decAvg10) {                // замер задержки: приём -> публикация (DKeys) и возраст кадра при выдаче (DLL)
         UINT d = shm->decAvg10 + shm->pubAvg10, a = shm->ageAvg10;
         wsprintfW(t, Tr(L_PH_LAT), (int)(d / 10), (int)(d % 10), (int)(a / 10), (int)(a % 10));

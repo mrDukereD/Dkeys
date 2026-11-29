@@ -35,7 +35,7 @@ struct VcamShm
 {
     unsigned int magic, version, hdrSize, bufSize;
     volatile long open;                     // DLL: 1 - камеру открыли (Start потока), 0 - закрыли (Stop/Shutdown)
-    unsigned int camW, camH;                // DLL: согласованный размер камеры (пока 0 - 1920x1080)
+    unsigned int camW, camH;                // DLL: согласованный размер камеры (1920x1080, 1280x720, 1080x1920 или 720x1280; пока 0 - 1920x1080)
     unsigned int pad0;
     volatile unsigned long long hb;         // DLL: GetTickCount64() на каждом выданном кадре (и при Start)
     volatile long last;                     // DKeys: индекс последнего опубликованного буфера
