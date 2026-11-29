@@ -18,6 +18,7 @@
 #include <ksproxy.h>
 #include <sddl.h>
 #include "vcamshm.h"
+#pragma comment(linker, "/VERSION:5.3")     // версия образа (этап 5.3: камеру создаёт сам DKeys); видна в свойствах PE, меняет файл при пересборке
 
 // GUID-ы, которых нет в import-библиотеках
 DEFINE_GUID(DK_PINNAME_VIDEO_CAPTURE, 0xFB6C4281, 0x0353, 0x11D1, 0x90, 0x5F, 0x00, 0x00, 0xC0, 0xCC, 0x16, 0xBA);

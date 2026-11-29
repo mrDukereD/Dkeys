@@ -19,6 +19,7 @@
 #include <dshow.h>
 #include <mfapi.h>
 #include <mfidl.h>
+#include <mfvirtualcamera.h>
 #include <mfreadwrite.h>
 #include <initguid.h>
 #include <mmdeviceapi.h>
@@ -167,7 +168,7 @@ static volatile LONG g_vOn; static int g_vLim = 50, g_vCeil, g_vBoost; static wc
 static void VolToggle(void); static void VolOpen(void); static void VolSync(void);
 static volatile LONG g_dOn; static wchar_t g_dSrc[80], g_dDst[80]; static int g_dLat = 20; static void DupSync(void), DupToggle(void), MacroToggle(DWORD mods);      // дублирование звука: вкл, источник (пусто - по умолчанию), приёмник
 // камера телефона ([Phone]): поток H.264 с телефона -> общая память -> dkvcam.dll («DKeys Camera»). Ini разбирается в g_phc, в рабочие переменные - PhCommit.
-struct PhCfg { LONG on, vert; int port; wchar_t adb[260], serial[64]; };
+struct PhCfg { LONG on, vert, cam; int port; wchar_t adb[260], serial[64]; };
 static PhCfg g_phc; static volatile LONG g_phVert; static int g_phPort = 28700; static wchar_t g_phAdb[260], g_phSerial[64]; static void PhSync(void), PhVertToggle(void);
 static volatile BYTE g_ioKey[65536], g_ioMouse[8]; static volatile DWORD g_ioHit[65536], g_ioMHit[8], g_ioMUp[8]; static volatile DWORD g_ioWheelT; static volatile int g_ioWheelD;   // состояние ввода для оверлея (из хуков)
 static OvCfg *OvCfgGet(const wchar_t *stem, BOOL create) {
@@ -273,6 +274,11 @@ X(L_PH_ST0, "phone.st_nocam", L"Камера DKeys не создана") \
 X(L_PH_ST1, "phone.st_idle", L"Камеру не открыли") \
 X(L_PH_ST2, "phone.st_wait", L"Ждём телефон…") \
 X(L_PH_ST3, "phone.st_on", L"Подключено: %dx%d, %d fps") \
+X(L_PH_STREG, "phone.st_noreg", L"Камера не зарегистрирована") \
+X(L_PH_STERR, "phone.st_err", L"Камера не создана (ошибка 0x%08X)") \
+X(L_PH_STWIN, "phone.st_nowin", L"Камера недоступна (нужна Windows 11)") \
+X(L_PH_REG, "phone.register", L"Зарегистрировать камеру…") \
+X(L_PH_REGFAIL, "phone.regfail", L"Не удалось зарегистрировать камеру (код %d)") \
 X(L_VOL_SET, "vol.set", L"Окно настройки порога…") \
 X(L_VOL_DEV, "vol.device", L"Устройство вывода") \
 X(L_VOL_DEVDEF, "vol.device_def", L"По умолчанию") \
@@ -1388,6 +1394,9 @@ PowerShell=powershell.exe
 ; и отдаёт его камере. Холст и статус - в меню значка («Камера телефона»)
 ; Enabled: 1 включена | 0 выключена
 ;Enabled=1
+; Camera: 1 DKeys сам создаёт виртуальную камеру «DKeys Camera» (нужны Windows 11 и dkvcam.dll рядом с exe, один раз зарегистрированная: меню «Камера телефона») | 0 не создавать
+; (при Enabled=0 камера тоже не создаётся). Для отладки через vcam\vcamtest.exe поставьте Camera=0 или выйдите из DKeys: две камеры с одним именем мешают друг другу
+;Camera=1
 ; Vertical: 1 вертикальный холст 9:16 (картинка вписывается в кадр камеры с полями по бокам) | 0 горизонтальный 16:9
 ;Vertical=0
 ; Port: порт приложения на телефоне (adb forward tcp:Port tcp:Port)
@@ -1604,12 +1613,12 @@ static void AudCommit(void) {
     if (lstrcmpW(g_dDst, g_aud.dDst)) lstrcpynW(g_dDst, g_aud.dDst, 80);
     InterlockedExchange(&g_vOn, g_aud.vOn); InterlockedExchange(&g_dOn, g_aud.dOn);
 }
-static LONG g_phOnNow;                                                                // включён ли приём (g_phc.on после последней перечитки)
+static LONG g_phOnNow, g_phCamNow;                                                    // включён ли приём и создание камеры (g_phc.on/.cam после последней перечитки)
 static void PhCommit(void) {
     if (g_phPort != g_phc.port) g_phPort = g_phc.port;
     if (lstrcmpW(g_phAdb, g_phc.adb)) lstrcpynW(g_phAdb, g_phc.adb, 260);
     if (lstrcmpW(g_phSerial, g_phc.serial)) lstrcpynW(g_phSerial, g_phc.serial, 64);
-    InterlockedExchange(&g_phVert, g_phc.vert); InterlockedExchange(&g_phOnNow, g_phc.on);
+    InterlockedExchange(&g_phVert, g_phc.vert); InterlockedExchange(&g_phOnNow, g_phc.on); InterlockedExchange(&g_phCamNow, g_phc.cam);
     PhSync();
 }
 /* ---------- сторож VPN ([Guard]): трафик идёт мимо туннеля - убить процессы ----------
@@ -1922,7 +1931,7 @@ static void CfgDefaults(void) {
     g_rNoTb = TRUE; g_rCur = TRUE; g_rFx = TRUE; g_ringOn = TRUE; g_ringUp = TRUE; g_fxAll = TRUE; g_hlR = 22; g_hlA = 24; g_ringMs = 450; g_ringSz = 34; g_hlCol = 0xFFD60A; g_clL = 0x0A84FF; g_clR = 0xFF453A; g_rScr = 0; g_rMic[0] = 0; g_rDir[0] = 0; g_rTrk[0][0] = g_rTrk[1][0] = g_rTrk[2][0] = 0; g_rBeep = TRUE; g_rLvl = TRUE; g_rBeepHz = 15000; g_rAk = 128; g_rFps = 30; g_rPos[0] = g_rPos[1] = -99999;
     g_rPwd = TRUE; g_rShow = FALSE; g_rOvOn = TRUE; g_novc = 0; g_nopos = 0;
     memset(&g_aud, 0, sizeof g_aud); g_aud.vLim = 50; g_aud.dLat = 20;
-    memset(&g_phc, 0, sizeof g_phc); g_phc.on = 1; g_phc.port = 28700; lstrcpyW(g_phc.adb, L"adb.exe");
+    memset(&g_phc, 0, sizeof g_phc); g_phc.on = 1; g_phc.cam = 1; g_phc.port = 28700; lstrcpyW(g_phc.adb, L"adb.exe");
     g_tmFg = RGB(255, 255, 255); g_tmBg = RGB(0, 0, 0); g_tmAlpha = 60; g_tmSize = 48; g_tmNFav = 0;
     for (int i = 0; i < 5; i++) {
         g_tmState[i].end = 0; g_tmState[i].pos[0] = g_tmState[i].pos[1] = 80 + i * 40; g_tmState[i].deadline = 0;
@@ -2040,6 +2049,7 @@ static void CfgCb(const wchar_t *s, const wchar_t *k, const wchar_t *v) {
         else if (!lstrcmpiW(k, L"Latency")) { g_aud.dLat = ToInt(v); if (g_aud.dLat < 0) g_aud.dLat = 0; if (g_aud.dLat > 300) g_aud.dLat = 300; }
     } else if (!lstrcmpiW(s, L"Phone")) {
         if (!lstrcmpiW(k, L"Enabled")) g_phc.on = ToInt(v) != 0;
+        else if (!lstrcmpiW(k, L"Camera")) g_phc.cam = ToInt(v) != 0;
         else if (!lstrcmpiW(k, L"Vertical")) g_phc.vert = ToInt(v) != 0;
         else if (!lstrcmpiW(k, L"Port")) g_phc.port = Clamp(ToInt(v), 1, 65535);
         else if (!lstrcmpiW(k, L"Adb")) { if (*v) lstrcpynW(g_phc.adb, v, 260); }
@@ -10624,21 +10634,104 @@ static DWORD WINAPI Worker(LPVOID) {
     if (mf) MFShutdown();
     CoUninitialize(); return 0;
 }
-static void Stop(void) { if (th) { stopF = 1; WaitForSingleObject(th, 8000); CloseHandle(th); th = NULL; } }
+/* ---- создание виртуальной камеры «DKeys Camera» самим DKeys ----
+   dkvcam.dll лежит рядом с exe и зарегистрирована в HKLM (один раз, с повышением: `DKeys.exe vcamreg`, пункт меню «Зарегистрировать камеру…»).
+   Камера создаётся и убирается в своём потоке (MTA): создание и Remove не задерживают окно. mfsensorgroup.dll грузится динамически - без неё (Windows 10) камеры нет, но и падения нет. */
+static const wchar_t kVcClsid[] = L"{6B1E9A52-3D7C-4F08-9A25-C1D84E7F03B6}";
+typedef HRESULT (WINAPI *PFN_CreateVC)(MFVirtualCameraType, MFVirtualCameraLifetime, MFVirtualCameraAccess, LPCWSTR, LPCWSTR, const GUID *, ULONG, IMFVirtualCamera **);
+static HANDLE cth, cEvt; static volatile LONG cStop, cSt, cErr, regBusy;               // cSt: 0 не создаём/не создана, 1 создана, 2 не зарегистрирована, 3 ошибка (cErr), 4 нет Windows 11
+static void VcOwnDll(wchar_t *p) {                                                    // dkvcam.dll рядом с exe
+    GetModuleFileNameW(NULL, p, MAX_PATH);
+    wchar_t *s = p; for (wchar_t *q = p; *q; q++) if (*q == L'\\') s = q + 1;
+    lstrcpyW(s, L"dkvcam.dll");
+}
+static BOOL VcRegistered(void) {                                                      // в HKLM путь именно к нашей dkvcam.dll
+    wchar_t own[MAX_PATH], v[MAX_PATH], key[160]; DWORD n = sizeof v; VcOwnDll(own);
+    wsprintfW(key, L"Software\\Classes\\CLSID\\%s\\InprocServer32", kVcClsid);
+    if (RegGetValueW(HKEY_LOCAL_MACHINE, key, NULL, RRF_RT_REG_SZ | RRF_SUBKEY_WOW6464KEY, NULL, v, &n)) return FALSE;
+    return !lstrcmpiW(v, own);
+}
+static int RegCmd(BOOL reg) {                                                         // `DKeys.exe vcamreg|vcamunreg` (от администратора): код возврата 0 - готово
+    wchar_t p[MAX_PATH]; VcOwnDll(p);
+    HMODULE m = LoadLibraryW(p); if (!m) return 2;
+    HRESULT (WINAPI *f)() = (HRESULT (WINAPI *)())GetProcAddress(m, reg ? "DllRegisterServer" : "DllUnregisterServer");
+    HRESULT hr = f ? f() : E_FAIL; FreeLibrary(m);
+    return FAILED(hr) ? ((hr & 0xFFFF) == ERROR_ACCESS_DENIED ? 5 : 1) : 0;
+}
+static DWORD WINAPI CamWorker(LPVOID) {
+    CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    BOOL mf = SUCCEEDED(MFStartup(MF_VERSION));
+    HMODULE ms = LoadLibraryW(L"mfsensorgroup.dll");
+    PFN_CreateVC fn = ms ? (PFN_CreateVC)GetProcAddress(ms, "MFCreateVirtualCamera") : NULL;
+    IMFVirtualCamera *vc = NULL;
+    while (!cStop) {
+        BOOL want = g_phOnNow && g_phCamNow;
+        if (!want) {
+            if (vc) { vc->Remove(); vc->Release(); vc = NULL; Log(L"Phone: камера убрана"); }   // после Remove Shutdown не вызывать
+            cSt = 0;
+        } else if (!vc) {
+            wchar_t own[MAX_PATH]; VcOwnDll(own);
+            if (!fn || !mf) cSt = 4;
+            else if (GetFileAttributesW(own) == INVALID_FILE_ATTRIBUTES) { cErr = HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND); cSt = 3; }
+            else if (!VcRegistered()) cSt = 2;
+            else {
+                HRESULT hr = fn(MFVirtualCameraType_SoftwareCameraSource, MFVirtualCameraLifetime_Session, MFVirtualCameraAccess_CurrentUser, L"DKeys Camera", kVcClsid, NULL, 0, &vc);
+                if (SUCCEEDED(hr)) { hr = vc->Start(NULL); if (FAILED(hr)) { vc->Remove(); vc->Release(); vc = NULL; } }
+                else vc = NULL;
+                if (vc) { cSt = 1; Log(L"Phone: камера создана"); } else { cErr = hr; cSt = 3; Log(L"Phone: камера не создана 0x%08X", (UINT)hr); }
+            }
+        }
+        WaitForSingleObject(cEvt, vc ? INFINITE : 4000);                              // не создана - раз в 4 с проверяем регистрацию и пробуем снова
+    }
+    if (vc) { vc->Remove(); vc->Release(); }
+    cSt = 0;
+    if (ms) FreeLibrary(ms);
+    if (mf) MFShutdown();
+    CoUninitialize(); return 0;
+}
+static DWORD WINAPI RegThread(LPVOID) {                                               // запуск `DKeys.exe vcamreg` с повышением (UAC), без блокировки окна
+    CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+    SHELLEXECUTEINFOW e; memset(&e, 0, sizeof e);
+    e.cbSize = sizeof e; e.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI; e.lpVerb = g_elev ? NULL : L"runas";
+    e.lpFile = g_exe; e.lpParameters = L"vcamreg"; e.nShow = SW_HIDE;
+    DWORD rc = 1;
+    if (ShellExecuteExW(&e)) { if (e.hProcess) { WaitForSingleObject(e.hProcess, 120000); GetExitCodeProcess(e.hProcess, &rc); CloseHandle(e.hProcess); } }
+    else if (GetLastError() == ERROR_CANCELLED) rc = (DWORD)-1;                      // отказ в UAC - молча
+    Log(L"Phone: регистрация камеры, код %d", (int)rc);
+    if (rc == 0) { if (cEvt) SetEvent(cEvt); }
+    else if (rc != (DWORD)-1) { wchar_t m[120]; wsprintfW(m, Tr(L_PH_REGFAIL), (int)rc); PostMessageW(g_hwnd, WM_APP_MACRO, 0, (LPARAM)Dup(m)); }
+    InterlockedExchange(&regBusy, 0);
+    CoUninitialize(); return 0;
+}
+static void Stop(void) {
+    if (cth) { cStop = 1; SetEvent(cEvt); WaitForSingleObject(cth, 6000); CloseHandle(cth); cth = NULL; }
+    if (th) { stopF = 1; WaitForSingleObject(th, 8000); CloseHandle(th); th = NULL; }
+}
 static void Sync(void) {
     if (g_phOnNow && !th) { stopF = 0; th = CreateThread(NULL, 0, Worker, NULL, 0, NULL); }
-    else if (!g_phOnNow) { Stop(); stSt = 1; }
+    else if (!g_phOnNow && th) { stopF = 1; WaitForSingleObject(th, 8000); CloseHandle(th); th = NULL; stSt = 1; }
+    if (!cEvt) cEvt = CreateEventW(NULL, FALSE, FALSE, NULL);
+    if (g_phOnNow && g_phCamNow && !cth && cEvt) { cStop = 0; cth = CreateThread(NULL, 0, CamWorker, NULL, 0, NULL); }   // поток живёт до выхода и сам следит за настройкой
+    else if (cth) SetEvent(cEvt);
 }
 static HMENU Menu(void) {
     HMENU m = CreatePopupMenu(); wchar_t t[120];
     AppendMenuW(m, MF_STRING | (g_phVert ? MF_CHECKED : 0), 780, Tr(L_PH_VERT));
-    LONG s = stSt;
-    if (s == 3) wsprintfW(t, Tr(L_PH_ST3), (int)stW, (int)stH, (int)stFps); else lstrcpynW(t, Tr(s == 0 ? L_PH_ST0 : s == 1 ? L_PH_ST1 : L_PH_ST2), 120);
+    LONG s = stSt, c = cSt;
+    if (c == 2) lstrcpynW(t, Tr(L_PH_STREG), 120);
+    else if (c == 3) wsprintfW(t, Tr(L_PH_STERR), (UINT)cErr);
+    else if (c == 4) lstrcpynW(t, Tr(L_PH_STWIN), 120);
+    else if (s == 3) wsprintfW(t, Tr(L_PH_ST3), (int)stW, (int)stH, (int)stFps); else lstrcpynW(t, Tr(s == 0 ? L_PH_ST0 : s == 1 ? L_PH_ST1 : L_PH_ST2), 120);
     AppendMenuW(m, MF_STRING | MF_GRAYED, 781, t);
+    if (c == 2 || c == 3) AppendMenuW(m, MF_STRING | (regBusy ? MF_GRAYED : 0), 782, Tr(L_PH_REG));
     return m;
 }
 static void Cmd(int c) {
     if (c == 780) { LONG v = !g_phVert; InterlockedExchange(&g_phVert, v); IniSet(L"Phone", L"Vertical", v ? L"1" : L"0"); Log(L"Phone: вертикально = %d", (int)v); }
+    else if (c == 782 && !InterlockedExchange(&regBusy, 1)) {
+        HANDLE h = CreateThread(NULL, 0, RegThread, NULL, 0, NULL);
+        if (h) CloseHandle(h); else regBusy = 0;
+    }
 }
 }   // namespace PhoneNs
 static void PhSync(void) { PhoneNs::Sync(); }
@@ -12509,12 +12602,13 @@ static BOOL KeepAll(int) { return TRUE; }
 static BOOL KeepNone(int) { return FALSE; }
 static BOOL RecKeep(int c) { return c >= 1090 ? TRUE : c >= 300 ? (c - 300) % 8 < 4 : c != 25 && c != 61 && c != 63 && c != 68; }   // папки и окно настройки оверлеев - закрыть меню
 static BOOL VolKeep(int c) { return c != 601; }
+static BOOL PhKeep(int c) { return c == 780; }                         // «Вертикально» - меню открывается снова; регистрация камеры - закрыть
 static BOOL TmKeep(int) { return FALSE; }
 static void HidCmd(int c) { ShowHidden(c - 200); }
 static const struct MenuMod { int lo, hi; void (*cmd)(int); BOOL (*keep)(int); } kMenuMods[] = {
     {20, 69, RecNs::Cmd, RecKeep}, {300, 500, RecNs::Cmd, RecKeep}, {1090, 1280, RecNs::Cmd, RecKeep},                // запись: настройки, микрофоны 30..47, мониторы 50..57, оверлеи
     {200, 232, HidCmd, KeepNone}, {1000, 1064, QrCmd, KeepNone},          // скрытые окна; быстрый запуск ([QuickRun], до 64)                                                   // скрытые окна (g_hid[32])
-    {600, 700, VolNs::Cmd, VolKeep}, {700, 760, DupNs::Cmd, KeepAll}, {780, 790, PhoneNs::Cmd, KeepAll},
+    {600, 700, VolNs::Cmd, VolKeep}, {700, 760, DupNs::Cmd, KeepAll}, {780, 790, PhoneNs::Cmd, PhKeep},
     {899, 964, SchCmd, KeepAll}, {TM_ID, TM_ID + 80, TmCommand, TmKeep},
 };
 static void TrayMenuAt(POINT pt, int again);
@@ -12774,6 +12868,11 @@ static int Run(void) {
         const wchar_t *c = GetCommandLineW();
         if (*c == L'"') { c++; while (*c && *c != L'"') c++; if (*c) c++; } else while (*c && *c != L' ') c++;
         while (*c == L' ') c++;
+        for (int u = 0; u < 2; u++) {                                               // DKeys.exe vcamreg | vcamunreg: (раз)регистрация dkvcam.dll в HKLM (нужны права администратора), код 0 - готово
+            const wchar_t *w = u ? L"vcamunreg" : L"vcamreg"; int i = 0;
+            while (w[i] && (c[i] | 32) == w[i]) i++;
+            if (!w[i] && (c[i] == L' ' || !c[i])) return PhoneNs::RegCmd(!u);
+        }
         if ((c[0] | 32) == L'd' && (c[1] | 32) == L'o' && (c[2] == L' ' || !c[2])) {
             c += 2; while (*c == L' ') c++;
             int n = lstrlenW(c); wchar_t *a = (wchar_t *)Alloc((n + 2) * sizeof(wchar_t)); lstrcpyW(a, c);

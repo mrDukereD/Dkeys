@@ -1,5 +1,5 @@
 @echo off
-rem build.cmd: build to obj\, ask running DKeys to exit (do exit; else kill), copy exe to DEST (default D:\Progs\DKeys), start it again. Not admin: asks UAC and reruns itself elevated.
+rem build.cmd: build to obj\, ask running DKeys to exit (do exit; else kill), copy exe and dkvcam.dll to DEST (default D:\Progs\DKeys), start it again. Not admin: asks UAC and reruns itself elevated.
 setlocal
 rem not admin: relaunch self elevated (UAC prompt), hidden, output goes to obj\build.log and is printed here, exit code via obj\build.done
 fltmc >nul 2>&1 && goto :main
@@ -37,4 +37,19 @@ tasklist /fi "imagename eq DKeys.exe" 2>nul | find /i "DKeys.exe" >nul && (taskk
 copy /y obj\DKeys.exe "%DEST%\DKeys.exe" >nul || (echo copy to %DEST% failed - DKeys may run as admin, start build as administrator & exit /b 1)
 if exist "%DEST%\calendars" (copy /y calendars\*.py "%DEST%\calendars\" >nul & copy /y calendars\README.md "%DEST%\calendars\" >nul)
 echo installed %DEST%\DKeys.exe
+rem dkvcam.dll: build into obj\vcamb (Frame Server may hold obj\vcam), copy to DEST if changed; DKeys has already exited and removed the camera.
+rem File busy (Frame Server) - net stop FrameServer and retry. A DLL failure does not break the exe install. HKLM registration points to DEST\dkvcam.dll (once, via the tray menu).
+set "VOUT=obj\vcamb"
+set "OBJ_OUT=%VOUT%"
+call vcam\build_vcam.cmd || (echo WARNING: dkvcam.dll build failed & goto :dlldone)
+cd /d "%~dp0"
+if exist "%DEST%\dkvcam.dll" fc /b "%VOUT%\dkvcam.dll" "%DEST%\dkvcam.dll" >nul 2>&1 && (echo dkvcam.dll unchanged & goto :dlldone)
+copy /y "%VOUT%\dkvcam.dll" "%DEST%\dkvcam.dll" >nul 2>&1 && (echo installed %DEST%\dkvcam.dll & goto :dlldone)
+echo dkvcam.dll is busy - stopping FrameServer
+net stop FrameServer /y >nul 2>&1
+for /l %%i in (1,1,5) do ping -n 2 127.0.0.1 >nul
+copy /y "%VOUT%\dkvcam.dll" "%DEST%\dkvcam.dll" >nul 2>&1 && (echo installed %DEST%\dkvcam.dll after stopping FrameServer & goto :dlldone)
+echo WARNING: could not update %DEST%\dkvcam.dll (busy), the old one stays; DKeys.exe is installed
+:dlldone
+echo starting %DEST%\DKeys.exe
 start "" "%DEST%\DKeys.exe" <nul >nul 2>&1
