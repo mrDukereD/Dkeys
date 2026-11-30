@@ -93,14 +93,14 @@ void *memmove(void *d, const void *s, size_t n) {
 enum { DM_CTRL = 1, DM_ALT = 2, DM_SHIFT = 4, DM_WIN = 8 };
 /* Действия хоткеев, расписания, пульта и голоса - единственный список: id, имя в ini, аргумент.
    Новое действие: строка здесь + case в ExecBind (+ описание в шаблоне ini и README). Синонимы имён - kActAlias в ParseAction. */
-enum { AK_NONE, AK_BUF, AK_CMD, AK_PASTE, AK_BUFOPT, AK_DUR, AK_SCRN };   // аргумент: нет | буфер 1-9 | команда [@ папка] | буфер и запись | [буфер] | [время] | номер скрипта 1-10
+enum { AK_NONE, AK_BUF, AK_CMD, AK_PASTE, AK_BUFOPT, AK_DUR, AK_SCRN, AK_SCNOPT, AK_SCBTN };   // аргумент: нет | буфер 1-9 | команда [@ папка] | буфер и запись | [буфер] | [время] | номер скрипта 1-10 | [номер сцены] | кнопка сцены 1-5
 #define ACTION_LIST(X) \
 X(A_COPY, "copy", AK_BUF) X(A_PASTE, "paste", AK_PASTE) X(A_BUFFER, "buffer", AK_BUFOPT) X(A_HIST, "history", AK_NONE) X(A_LAUNCH, "launcher", AK_NONE) \
 X(A_RUN, "run", AK_CMD) X(A_ADMIN, "admin", AK_CMD) X(A_PY, "py", AK_CMD) X(A_PYRUN, "pyrun", AK_NONE) X(A_TOPMOST, "topmost", AK_NONE) \
 X(A_TOTRAY, "totray", AK_NONE) X(A_LAYOUT, "layout", AK_NONE) X(A_PAUSE, "pause", AK_NONE) X(A_WEBCAM, "webcam", AK_NONE) X(A_STOPWATCH, "stopwatch", AK_NONE) \
 X(A_TIMER, "timer", AK_DUR) X(A_DRAW, "draw", AK_NONE) X(A_PICKER, "picker", AK_NONE) X(A_RECORD, "record", AK_NONE) X(A_SCRIPTS, "scripts", AK_NONE) \
 X(A_VOL, "volume", AK_NONE) X(A_VOLSET, "volumeset", AK_NONE) X(A_DUP, "duplicate", AK_NONE) X(A_PHVERT, "phonevertical", AK_NONE) X(A_MACRO, "macro", AK_NONE) X(A_RECORDS, "records", AK_NONE) \
-X(A_AUDIO, "audio", AK_NONE) X(A_CUTTER, "cutter", AK_CMD) X(A_VOICE, "voice", AK_NONE) X(A_SCRIPTN, "script", AK_SCRN) X(A_VOICECMD, "voicecmd", AK_NONE) X(A_TRAYMENU, "traymenu", AK_NONE) X(A_TAKE, "take", AK_NONE) X(A_CALENDAR, "calendar", AK_CMD) X(A_EXIT, "exit", AK_NONE) X(A_KILL, "kill", AK_CMD)
+X(A_AUDIO, "audio", AK_NONE) X(A_CUTTER, "cutter", AK_CMD) X(A_VOICE, "voice", AK_NONE) X(A_SCRIPTN, "script", AK_SCRN) X(A_VOICECMD, "voicecmd", AK_NONE) X(A_TRAYMENU, "traymenu", AK_NONE) X(A_TAKE, "take", AK_NONE) X(A_CALENDAR, "calendar", AK_CMD) X(A_EXIT, "exit", AK_NONE) X(A_KILL, "kill", AK_CMD) X(A_SCENE, "scene", AK_SCNOPT) X(A_SCENEBTN, "scenebtn", AK_SCBTN)
 #define ACT_ID(id, nm, k) id,
 enum { A_NONE, ACTION_LIST(ACT_ID) A_COUNT };
 #undef ACT_ID
@@ -168,8 +168,8 @@ static BOOL g_rDummy, g_rFx = TRUE, g_ringOn = TRUE, g_ringUp = TRUE, g_fxAll = 
 static int g_hlR = 22, g_hlA = 24, g_ringMs = 450, g_ringSz = 34;                    // радиус и яркость (%) подсветки, длительность (мс) и размер кольца
 static DWORD g_hlCol = 0xFFD60A, g_clL = 0x0A84FF, g_clR = 0xFF453A;                 // цвета 0xRRGGBB: подсветка, левый и правый клик
 struct OvCfg { wchar_t stem[64]; int mode, x, y, sc; };      // mode: 0 выкл, 1 на видео, 2 отдельный файл; x,y - доля кадра в ‰; sc - масштаб в %
-static OvCfg g_ovc[24]; static int g_novc; static BOOL g_rPwd = TRUE, g_rShow, g_rOvOn = TRUE;   // g_rOvOn: оверлеи включены (общий выключатель: и запись, и показ на экране; режимы пресетов не трогает)
-static void RecShowSync(void); static BOOL RecBusy(void); static void RecMark(void);
+static OvCfg g_ovc[24]; static int g_novc; static int g_scene; static BOOL g_rSceneBtn = TRUE; static BOOL g_rPwd = TRUE, g_rShow, g_rOvOn = TRUE;   // g_rOvOn: оверлеи включены (общий выключатель: и запись, и показ на экране; режимы пресетов не трогает)
+static void RecShowSync(void); static BOOL RecBusy(void); static void RecMark(void); static void RecScene(int n), RecSceneBtn(int b);
 static volatile LONG g_vOn; static int g_vLim = 50, g_vCeil, g_vBoost; static wchar_t g_vDev[80];     // стабильная громкость: вкл, порог пика %, потолок громкости %, подтяжка тихого %, устройство
 static void VolToggle(void); static void VolOpen(void); static void VolSync(void);
 static volatile LONG g_dOn; static wchar_t g_dSrc[80], g_dDst[80]; static int g_dLat = 20; static void DupSync(void), DupToggle(void), MacroToggle(DWORD mods);      // дублирование звука: вкл, источник (пусто - по умолчанию), приёмник
@@ -462,7 +462,8 @@ X(L_CC_CLOSE, "cc.close", L"Закрыть") \
 X(L_CC_SAVED, "cc.saved", L"Сохранено: %s") \
 X(L_CC_FAIL, "cc.fail", L"Не удалось сохранить") \
 X(L_CC_ASKSAVE, "cc.asksave", L"Сохранить изменения пресета?") \
-X(L_REC_OV_PWD, "rec.ov_pwd", L"Не показывать клавиши в полях пароля") \
+X(L_SC_MENU, "sc.menu", L"Сцены") X(L_SC_NEW, "sc.new", L"Сохранить раскладку как новую сцену") X(L_SC_OVR, "sc.overwrite", L"Перезаписать текущую сцену") X(L_SC_REN, "sc.rename", L"Переименовать текущую…") X(L_SC_BTN, "sc.button", L"Кнопка текущей") X(L_SC_BTN0, "sc.button_none", L"нет") X(L_SC_DEL, "sc.delete", L"Удалить текущую") X(L_SC_SHOWBTN, "sc.show_buttons", L"Показывать кнопки сцен") X(L_SC_DIR, "sc.dir", L"Папка scenes") X(L_SC_NAME_T, "sc.name_title", L"Имя сцены") X(L_SC_SAVED, "sc.saved", L"Сцена %d сохранена") X(L_SC_APPLIED, "sc.applied", L"Сцена %d") X(L_SC_EMPTY, "sc.empty", L"Сцен нет") \
+X(L_SC_NOSUCH, "sc.nosuch", L"Сцены %d нет") X(L_SC_NOBTN, "sc.nobtn", L"На кнопке %d нет сцены") X(L_SC_DELD, "sc.deleted", L"Сцена %d удалена (в Корзину)") X(L_SC_FAIL, "sc.fail", L"Не удалось выполнить действие со сценой") X(L_REC_OV_PWD, "rec.ov_pwd", L"Не показывать клавиши в полях пароля") \
 X(L_REC_OV_DIR, "rec.ov_dir", L"Папка overlays") \
 X(L_REC_OV_NONE, "rec.ov_none", L"Пресетов нет (папка overlays)") \
 X(L_REC_OV_BAD, "rec.ov_bad", L"Не удалось загрузить пресет") \
@@ -1602,6 +1603,8 @@ static BOOL ParseAction(const wchar_t *v, Bind *b) {
         } else if (T[i].kind == AK_BUFOPT) { b->n = *v ? ToInt(v) : 0; if (b->n < 0 || b->n > 9) return FALSE; }
         else if (T[i].kind == AK_DUR) b->n = *v ? ParseDur(v) : 0;                    // timer [время]: со временем - сразу запустить
         else if (T[i].kind == AK_SCRN) { b->n = ToInt(v); if (b->n < 1 || b->n > 10) return FALSE; }
+        else if (T[i].kind == AK_SCNOPT) { b->n = *v ? ToInt(v) : 0; if (b->n < 0 || b->n > 99999) return FALSE; }       // scene [N]: без номера - следующая по кругу
+        else if (T[i].kind == AK_SCBTN) { b->n = ToInt(v); if (b->n < 1 || b->n > 5) return FALSE; }
         return TRUE;
     }
     if (!lstrcmpiW(name, L"notify")) { b->act = A_PY; SplitDir(start, b); return TRUE; }
@@ -2008,7 +2011,7 @@ static void CfgDefaults(void) {
     g_pyPause = 1; g_toasts = 1; g_editor[0] = 0; g_bufMax = 10; g_layoutWord = 0; g_layoutSwitch = 1;
     g_dLive = FALSE; g_dCol = 0; g_dWid = 1; g_dSaveDir[0] = 0;
     g_rNoTb = TRUE; g_rCur = TRUE; g_rFx = TRUE; g_ringOn = TRUE; g_ringUp = TRUE; g_fxAll = TRUE; g_hlR = 22; g_hlA = 24; g_ringMs = 450; g_ringSz = 34; g_hlCol = 0xFFD60A; g_clL = 0x0A84FF; g_clR = 0xFF453A; g_rScr = 0; g_rMic[0] = 0; g_rDir[0] = 0; g_rTrk[0][0] = g_rTrk[1][0] = g_rTrk[2][0] = 0; g_rBeep = TRUE; g_rLvl = TRUE; g_rBeepHz = 15000; g_rAk = 128; g_rFps = 30; g_rPos[0] = g_rPos[1] = -99999;
-    g_rPwd = TRUE; g_rShow = FALSE; g_rOvOn = TRUE; g_novc = 0; g_nopos = 0;
+    g_rPwd = TRUE; g_rShow = FALSE; g_rOvOn = TRUE; g_novc = 0; g_nopos = 0; g_scene = 0; g_rSceneBtn = TRUE;
     memset(&g_aud, 0, sizeof g_aud); g_aud.vLim = 50; g_aud.dLat = 20;
     memset(&g_phc, 0, sizeof g_phc); g_phc.on = 1; g_phc.cam = 1; g_phc.port = 28700; lstrcpyW(g_phc.adb, L"adb.exe");
     g_tmFg = RGB(255, 255, 255); g_tmBg = RGB(0, 0, 0); g_tmAlpha = 60; g_tmSize = 48; g_tmNFav = 0;
@@ -2104,6 +2107,8 @@ static void CfgCb(const wchar_t *s, const wchar_t *k, const wchar_t *v) {
         if (!lstrcmpiW(k, L"HidePasswords")) g_rPwd = ToInt(v) != 0;
         else if (!lstrcmpiW(k, L"Show")) g_rShow = ToInt(v) != 0;
         else if (!lstrcmpiW(k, L"Record")) g_rOvOn = ToInt(v) != 0;
+        else if (!lstrcmpiW(k, L"Scene")) g_scene = Clamp(ToInt(v), 0, 99999);
+        else if (!lstrcmpiW(k, L"SceneButtons")) g_rSceneBtn = ToInt(v) != 0;
         else { OvCfg *c = OvCfgGet(k, TRUE); if (c) { const wchar_t *q = v; c->mode = ToInt(q) & 3; if (c->mode == 3) c->mode = 1; int *f[3] = {&c->x, &c->y, &c->sc};
             for (int i = 0; i < 3; i++) { while (*q && *q != L',') q++; if (!*q) break; q++; *f[i] = ToInt(q); }
             if (c->sc < 10) c->sc = 10; if (c->sc > 600) c->sc = 600; } }
@@ -4076,6 +4081,8 @@ static void ExecBind(const Bind *b) {
     case A_EXIT: DestroyWindow(g_hwnd); break;
     case A_KILL: GuardKillSpec(b->arg); break;
     case A_SCRIPTN: RunScriptN(b->n); break;
+    case A_SCENE: RecScene(b->n); break;
+    case A_SCENEBTN: RecSceneBtn(b->n); break;
     case A_PAUSE: InterlockedExchange(&g_paused, !g_paused); Toast(g_paused ? Tr(L_T_PAUSED) : Tr(L_T_WORKING)); break;
     }
 }
@@ -8408,7 +8415,7 @@ static void ScanDir(const wchar_t *dir, int depth, const wchar_t *grp) {
     do {
         if (fd.cFileName[0] == L'.') continue;
         wchar_t full[MAX_PATH]; lstrcpynW(full, dir, MAX_PATH); Cat(full, MAX_PATH, L"\\"); Cat(full, MAX_PATH, fd.cFileName);
-        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) { if (depth < 2) ScanDir(full, depth + 1, depth == 0 ? fd.cFileName : grp); continue; }
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) { if (depth == 0 && !lstrcmpiW(fd.cFileName, L"scenes")) continue; if (depth < 2) ScanDir(full, depth + 1, depth == 0 ? fd.cFileName : grp); continue; }
         int l = lstrlenW(fd.cFileName); if (l < 6 || lstrcmpiW(fd.cFileName + l - 5, L".json") || npre >= 24) continue;
         OvPre *p = &pre[npre]; memset(p, 0, sizeof *p); lstrcpynW(p->grp, grp, 48); lstrcpynW(p->stem, fd.cFileName, l - 4 < 64 ? l - 4 : 64); lstrcpynW(p->json, full, MAX_PATH);
         if (JsonIsCam(full)) { p->cam = TRUE; npre++; continue; }        // камера: парный png не нужен
@@ -9822,6 +9829,295 @@ static void Open(int i) {
     ShowWindow(w, SW_SHOW); ForceFg(w);
 }
 }   // namespace CcNs
+/* --- сцены оверлеев: снимок раскладки (какие пресеты включены, режим, положение и масштаб, положения по мониторам); файл overlays\scenes\<N>.json (plan_scenes.md) --- */
+namespace ScNs {
+struct Pos { wchar_t mon[24]; int x, y, sc; };
+struct Ovr { wchar_t stem[64]; int mode, x, y, sc, np; Pos pos[8]; };
+struct Scene { int num, button; wchar_t name[64]; int n; Ovr ov[24]; };      // во много КБ - только в куче
+struct Hdr { int num, button; wchar_t name[64]; };
+static Hdr lst[64]; static int nl;                                            // найденные сцены (по возрастанию номера)
+static int tgt;                                                               // сцена, к которой относятся пункты «…текущую» открытого меню
+static void FPath(int num, wchar_t *out) { lstrcpynW(out, g_dir, MAX_PATH); Cat(out, MAX_PATH, L"overlays\\scenes\\"); wchar_t t[16]; wsprintfW(t, L"%d.json", num); Cat(out, MAX_PATH, t); }
+static const char *SkipWs(const char *q, const char *e) { while (q < e && (*q == ' ' || *q == '\t' || *q == '\r' || *q == '\n')) q++; return q; }
+static const char *StrAt(const char *q, const char *e, wchar_t *out, int cap) {   // q на открывающей кавычке; строка с разбором \-экранирования -> out; возвращает указатель после закрывающей
+    int o = 0; q++;
+    while (q < e && *q != '"') {
+        if (*q == '\\' && q + 1 < e) {
+            q++; wchar_t c;
+            if (*q == 'u') { int v = 0, k = 0; while (k < 4 && q + 1 < e) { char h = q[1]; int d = h >= '0' && h <= '9' ? h - '0' : (h | 32) >= 'a' && (h | 32) <= 'f' ? (h | 32) - 'a' + 10 : -1; if (d < 0) break; v = v * 16 + d; q++; k++; } c = (wchar_t)v; }
+            else if (*q == 'n') c = L'\n'; else if (*q == 't') c = L'\t'; else if (*q == 'r') c = L'\r'; else c = (wchar_t)(BYTE)*q;
+            q++; if (o < cap - 1) out[o++] = c;
+        } else {
+            const char *b = q; while (q < e && *q != '"' && *q != '\\') q++;
+            if (cap - 1 - o > 0) { int w = MultiByteToWideChar(CP_UTF8, 0, b, (int)(q - b), out + o, cap - 1 - o); if (w > 0) o += w; }
+        }
+    }
+    out[o] = 0; return q < e ? q + 1 : q;
+}
+static const char *ObjEnd(const char *q, const char *e) {                      // q на '{' или '[' -> после парной скобки
+    int dp = 0;
+    for (; q < e; q++) {
+        if (*q == '{' || *q == '[') dp++;
+        else if (*q == '}' || *q == ']') { if (--dp <= 0) return q + 1; }
+        else if (*q == '"') { q++; while (q < e && *q != '"') { if (*q == '\\') q++; q++; } }
+    }
+    return e;
+}
+static int JI(const char *s, const char *e, const char *key, int def) {
+    const char *q = JTop(s, e, key); if (!q || q >= e || !((*q >= '0' && *q <= '9') || *q == '-' || *q == '"')) return def;
+    return JInt(q, e);
+}
+static BOOL Head(const char *s, const char *e, wchar_t *name, int *btn) {      // признак сцены, имя, кнопка
+    if (!JTop(s, e, "dkeys_scene")) return FALSE;
+    name[0] = 0; const char *q = JTop(s, e, "name"); if (q && q < e && *q == '"') StrAt(q, e, name, 64);
+    *btn = JClamp(JI(s, e, "button", 0), 0, 5); return TRUE;
+}
+static void Body(const char *s, const char *e, Scene *sc) {                   // overlays: { "имя": { mode, x, y, sc, pos: { "DISPLAY1": [x,y,sc] } } }
+    sc->n = 0; const char *q = JTop(s, e, "overlays"); if (!q || q >= e || *q != '{') return;
+    const char *oe = ObjEnd(q, e); q++;
+    while (q < oe && sc->n < 24) {
+        while (q < oe && *q != '"') q++;
+        if (q >= oe) break;
+        Ovr *o = &sc->ov[sc->n]; memset(o, 0, sizeof *o);
+        q = StrAt(q, oe, o->stem, 64); q = SkipWs(q, oe); if (q < oe && *q == ':') q++; q = SkipWs(q, oe);
+        if (q >= oe || *q != '{') continue;
+        const char *ob = q, *ox = ObjEnd(q, oe); q = ox;
+        o->mode = JClamp(JI(ob, ox, "mode", 0), 0, 2); o->x = JI(ob, ox, "x", 700); o->y = JI(ob, ox, "y", 650); o->sc = JClamp(JI(ob, ox, "sc", 100), 10, 600);
+        const char *pq = JTop(ob, ox, "pos");
+        if (pq && pq < ox && *pq == '{') {
+            const char *pe = ObjEnd(pq, ox); pq++;
+            while (pq < pe && o->np < 8) {
+                while (pq < pe && *pq != '"') pq++;
+                if (pq >= pe) break;
+                Pos *p = &o->pos[o->np]; p->mon[0] = 0;
+                pq = StrAt(pq, pe, p->mon, 24); pq = SkipWs(pq, pe); if (pq < pe && *pq == ':') pq++; pq = SkipWs(pq, pe);
+                if (pq >= pe || *pq != '[') continue;
+                pq++; p->x = JInt(pq, pe); p->y = JInt(pq, pe); p->sc = JClamp(JInt(pq, pe), 10, 600);
+                while (pq < pe && *pq != ']') pq++;
+                if (pq < pe) pq++;
+                if (p->mon[0]) o->np++;
+            }
+        }
+        if (o->mode) sc->n++;
+    }
+}
+static BYTE *Doc(const wchar_t *p, DWORD *sz, const char **s, const char **e) {
+    BYTE *raw = ReadAll(p, sz); if (!raw) return NULL;
+    *s = (const char *)raw; *e = *s + *sz; if (*sz >= 3 && raw[0] == 0xEF && raw[1] == 0xBB && raw[2] == 0xBF) *s += 3;
+    return raw;
+}
+static Scene *Load(int num) {
+    wchar_t p[MAX_PATH]; FPath(num, p); DWORD sz; const char *s, *e; BYTE *raw = Doc(p, &sz, &s, &e); if (!raw) return NULL;
+    Scene *sc = (Scene *)Alloc(sizeof(Scene));
+    if (!Head(s, e, sc->name, &sc->button)) { Free(sc); Free(raw); return NULL; }
+    sc->num = num; Body(s, e, sc); Free(raw); return sc;
+}
+static void Esc(Buf *b, const wchar_t *t) {
+    BufAdd(b, L"\"");
+    for (; *t; t++) {
+        wchar_t c = *t;
+        if (c == L'"' || c == L'\\') { wchar_t x[3] = {L'\\', c, 0}; BufAdd(b, x); }
+        else if (c < 32) { wchar_t x[8]; wsprintfW(x, L"\\u%04x", (unsigned)c); BufAdd(b, x); }
+        else BufAdd(b, &c, 1);
+    }
+    BufAdd(b, L"\"");
+}
+static BOOL Save(const Scene *sc) {
+    Buf b = {0}; wchar_t t[200];
+    wsprintfW(t, L"{ \"dkeys_scene\": %d, \"name\": ", sc->num); BufAdd(&b, t); Esc(&b, sc->name);
+    wsprintfW(t, L", \"button\": %d,\r\n  \"overlays\": {", sc->button); BufAdd(&b, t);
+    for (int i = 0; i < sc->n; i++) {
+        const Ovr *o = &sc->ov[i];
+        BufAdd(&b, i ? L",\r\n    " : L"\r\n    "); Esc(&b, o->stem);
+        wsprintfW(t, L": { \"mode\": %d, \"x\": %d, \"y\": %d, \"sc\": %d, \"pos\": {", o->mode, o->x, o->y, o->sc); BufAdd(&b, t);
+        for (int j = 0; j < o->np; j++) { BufAdd(&b, j ? L", " : L" "); Esc(&b, o->pos[j].mon); wsprintfW(t, L": [%d,%d,%d]", o->pos[j].x, o->pos[j].y, o->pos[j].sc); BufAdd(&b, t); }
+        BufAdd(&b, o->np ? L" } }" : L"} }");
+    }
+    BufAdd(&b, sc->n ? L"\r\n  }\r\n}\r\n" : L"}\r\n}\r\n");
+    wchar_t d[MAX_PATH], p[MAX_PATH]; lstrcpynW(d, g_dir, MAX_PATH); Cat(d, MAX_PATH, L"overlays"); CreateDirectoryW(d, NULL); Cat(d, MAX_PATH, L"\\scenes"); CreateDirectoryW(d, NULL);
+    FPath(sc->num, p); int n; char *u = ToUtf8(b.p ? b.p : L"", &n); BOOL ok = WriteAtomic(p, u, n); Free(u); Free(b.p); return ok;
+}
+static int Find(int num) { for (int i = 0; i < nl; i++) if (lst[i].num == num) return i; return -1; }
+static void Scan(void) {
+    nl = 0; wchar_t pat[MAX_PATH]; lstrcpynW(pat, g_dir, MAX_PATH); Cat(pat, MAX_PATH, L"overlays\\scenes\\*.json");
+    WIN32_FIND_DATAW fd; HANDLE h = FindFirstFileW(pat, &fd); if (h == INVALID_HANDLE_VALUE) return;
+    do {
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+        const wchar_t *f = fd.cFileName; int n = 0, i = 0;
+        if (f[0] == L'0') continue;
+        for (; f[i] >= L'0' && f[i] <= L'9' && i < 6; i++) n = n * 10 + (f[i] - L'0');
+        if (!i || lstrcmpiW(f + i, L".json") || nl >= 64) continue;
+        wchar_t p[MAX_PATH]; FPath(n, p); DWORD sz; const char *s, *e; BYTE *raw = Doc(p, &sz, &s, &e); if (!raw) continue;
+        Hdr *hd = &lst[nl]; memset(hd, 0, sizeof *hd);
+        if (Head(s, e, hd->name, &hd->button)) { hd->num = n; nl++; }
+        Free(raw);
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+    for (int i = 1; i < nl; i++) { Hdr t = lst[i]; int j = i - 1; while (j >= 0 && lst[j].num > t.num) { lst[j + 1] = lst[j]; j--; } lst[j + 1] = t; }
+}
+static void Snap(Scene *sc) {                                                  // текущая раскладка (g_ovc, g_opos) -> сцена
+    sc->n = 0;
+    for (int i = 0; i < g_novc && sc->n < 24; i++) {
+        OvCfg *c = &g_ovc[i]; if (!c->mode) continue;
+        Ovr *o = &sc->ov[sc->n++]; memset(o, 0, sizeof *o);
+        lstrcpynW(o->stem, c->stem, 64); o->mode = c->mode; o->x = c->x; o->y = c->y; o->sc = c->sc;
+        for (int j = 0; j < g_nopos && o->np < 8; j++) if (!lstrcmpiW(g_opos[j].stem, c->stem)) { Pos *p = &o->pos[o->np++]; lstrcpynW(p->mon, g_opos[j].mon, 24); p->x = g_opos[j].x; p->y = g_opos[j].y; p->sc = g_opos[j].sc; }
+    }
+}
+static const Ovr *FindOv(const Scene *sc, const wchar_t *stem) { for (int i = 0; i < sc->n; i++) if (!lstrcmpiW(sc->ov[i].stem, stem)) return &sc->ov[i]; return NULL; }
+static BOOL Differs(const Scene *sc) {                                         // текущая раскладка отличается от сцены (положения - по текущему монитору и по [OverlayPos])
+    wchar_t mk[24]; MonKey(mk);
+    for (int i = 0; i < g_novc; i++) {
+        OvCfg *c = &g_ovc[i]; const Ovr *o = FindOv(sc, c->stem);
+        if (!c->mode) { if (o) return TRUE; continue; }
+        if (!o || o->mode != c->mode) return TRUE;
+        BOOL hasMon = FALSE; for (int j = 0; j < o->np; j++) if (!lstrcmpiW(o->pos[j].mon, mk)) hasMon = TRUE;
+        if (!hasMon && (c->x != o->x || c->y != o->y || c->sc != o->sc)) return TRUE;
+    }
+    for (int k = 0; k < sc->n; k++) {
+        const Ovr *o = &sc->ov[k]; OvCfg *c = OvCfgGet(o->stem, FALSE); if (!c || c->mode != o->mode) return TRUE;
+        for (int j = 0; j < o->np; j++) { OvPos *p = OvPosGet(o->stem, o->pos[j].mon, FALSE); if (!p || p->x != o->pos[j].x || p->y != o->pos[j].y || p->sc != o->pos[j].sc) return TRUE; }
+    }
+    return FALSE;
+}
+static void SetCur(int num) { g_scene = num; wchar_t v[12]; wsprintfW(v, L"%d", num); IniSet(L"Overlay", L"Scene", v); }
+static void Apply(const Scene *sc) {                                           // сцена -> g_ovc / g_opos и ini; пресеты не из сцены выключаются
+    for (int i = 0; i < g_novc; i++) if (!FindOv(sc, g_ovc[i].stem)) g_ovc[i].mode = 0;
+    for (int k = 0; k < sc->n; k++) {
+        const Ovr *o = &sc->ov[k]; OvCfg *c = OvCfgGet(o->stem, TRUE); if (!c) continue;
+        c->mode = o->mode; c->x = o->x; c->y = o->y; c->sc = o->sc;
+        for (int j = g_nopos - 1; j >= 0; j--) if (!lstrcmpiW(g_opos[j].stem, o->stem)) {          // положения этого пресета заменяются положениями сцены
+            wchar_t kk[100]; wsprintfW(kk, L"%s|%s", g_opos[j].stem, g_opos[j].mon); IniSet(L"OverlayPos", kk, NULL);
+            for (int m = j; m + 1 < g_nopos; m++) g_opos[m] = g_opos[m + 1];
+            g_nopos--;
+        }
+        for (int j = 0; j < o->np; j++) {
+            OvPos *p = OvPosGet(o->stem, o->pos[j].mon, TRUE); if (!p) continue;
+            p->x = o->pos[j].x; p->y = o->pos[j].y; p->sc = o->pos[j].sc;
+            wchar_t kk[100], vv[48]; wsprintfW(kk, L"%s|%s", o->stem, o->pos[j].mon); wsprintfW(vv, L"%d,%d,%d", p->x, p->y, p->sc); IniSet(L"OverlayPos", kk, vv);
+        }
+    }
+    for (int i = 0; i < g_novc; i++) OvCfgSave(&g_ovc[i]);
+    SetCur(sc->num); OvApplyMon(); ShowSync();
+}
+static void Say(int id, int num, const wchar_t *name) {
+    wchar_t t[160]; wsprintfW(t, Tr(id), num); if (name && name[0]) { Cat(t, 160, L" \x00b7 "); Cat(t, 160, name); } Toast(t);
+}
+static void Do(int num) {
+    Scene *sc = Load(num);
+    if (!sc) { wchar_t t[80]; wsprintfW(t, Tr(L_SC_NOSUCH), num); Toast(t); return; }
+    Apply(sc); Say(L_SC_APPLIED, num, sc->name); Free(sc);
+}
+static void Next(void) {
+    Scan(); if (!nl) { Toast(Tr(L_SC_EMPTY)); return; }
+    int n = lst[0].num; for (int i = 0; i < nl; i++) if (lst[i].num > g_scene) { n = lst[i].num; break; }
+    Do(n);
+}
+static void ByBtn(int b) {
+    Scan(); for (int i = 0; i < nl; i++) if (lst[i].button == b) { Do(lst[i].num); return; }
+    wchar_t t[80]; wsprintfW(t, Tr(L_SC_NOBTN), b); Toast(t);
+}
+static void SaveNew(void) {
+    Scan(); if (nl >= 64) { Toast(Tr(L_SC_FAIL)); return; }
+    int num = 1; for (int i = 0; i < nl; i++) if (lst[i].num >= num) num = lst[i].num + 1;
+    Scene *sc = (Scene *)Alloc(sizeof(Scene)); sc->num = num; Snap(sc);
+    for (int b = 1; b <= 5 && !sc->button; b++) { BOOL used = FALSE; for (int i = 0; i < nl; i++) if (lst[i].button == b) used = TRUE; if (!used) sc->button = b; }
+    if (Save(sc)) { SetCur(num); Say(L_SC_SAVED, num, NULL); } else Toast(Tr(L_SC_FAIL));
+    Free(sc);
+}
+static void Overwrite(int num) {
+    Scene *sc = Load(num); if (!sc) { Toast(Tr(L_SC_FAIL)); return; }
+    Snap(sc); if (Save(sc)) { SetCur(num); Say(L_SC_SAVED, num, sc->name); } else Toast(Tr(L_SC_FAIL));
+    Free(sc);
+}
+static void SetButton(int num, int b) {
+    Scan();
+    if (b > 0) for (int i = 0; i < nl; i++) if (lst[i].num != num && lst[i].button == b) { Scene *o = Load(lst[i].num); if (o) { o->button = 0; Save(o); Free(o); } }     // кнопка у другой сцены снимается
+    Scene *sc = Load(num); if (!sc) { Toast(Tr(L_SC_FAIL)); return; }
+    sc->button = b; if (!Save(sc)) Toast(Tr(L_SC_FAIL)); Free(sc);
+}
+static void Delete(int num) {
+    wchar_t p[MAX_PATH + 2]; FPath(num, p); p[lstrlenW(p) + 1] = 0;
+    SHFILEOPSTRUCTW op; memset(&op, 0, sizeof op); op.wFunc = FO_DELETE; op.pFrom = p; op.fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI;
+    if (SHFileOperationW(&op) || op.fAnyOperationsAborted) { Toast(Tr(L_SC_FAIL)); return; }
+    if (g_scene == num) SetCur(0);
+    Say(L_SC_DELD, num, NULL);
+}
+/* маленький диалог ввода строки (имя сцены) */
+static wchar_t dbuf[64]; static BOOL ddone, dok; static HWND dedit;
+static LRESULT CALLBACK DProc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    if (m == WM_COMMAND) {
+        if (LOWORD(w) == IDOK) { GetWindowTextW(dedit, dbuf, 64); dok = TRUE; ddone = TRUE; return 0; }
+        if (LOWORD(w) == IDCANCEL) { ddone = TRUE; return 0; }
+    }
+    if (m == WM_CLOSE) { ddone = TRUE; return 0; }
+    return DefWindowProcW(h, m, w, l);
+}
+static BOOL Ask(const wchar_t *title, wchar_t *buf) {                           // buf[64]: исходное значение / результат
+    static BOOL reg; if (!reg) { RegClass(L"DKSceneName", DProc, 0); reg = TRUE; }
+    POINT pt; GetCursorPos(&pt); MONITORINFO mi; mi.cbSize = sizeof mi; GetMonitorInfoW(MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST), &mi);
+    DWORD st = WS_POPUP | WS_CAPTION | WS_SYSMENU, ex = WS_EX_TOPMOST | WS_EX_DLGMODALFRAME;
+    RECT r = {0, 0, 320, 88}; AdjustWindowRectEx(&r, st, FALSE, ex);
+    int W = r.right - r.left, H = r.bottom - r.top, X = (mi.rcWork.left + mi.rcWork.right - W) / 2, Y = (mi.rcWork.top + mi.rcWork.bottom - H) / 2;
+    HWND dw = CreateWindowExW(ex, L"DKSceneName", title, st, X, Y, W, H, NULL, NULL, g_inst, NULL); if (!dw) return FALSE;
+    HFONT f = (HFONT)GetStockObject(DEFAULT_GUI_FONT);
+    dedit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", buf, WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL, 12, 12, 296, 24, dw, (HMENU)100, g_inst, NULL);
+    HWND ok = CreateWindowExW(0, L"BUTTON", L"OK", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON, 148, 50, 76, 26, dw, (HMENU)IDOK, g_inst, NULL);
+    HWND cn = CreateWindowExW(0, L"BUTTON", Tr(L_CANCEL), WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON, 232, 50, 76, 26, dw, (HMENU)IDCANCEL, g_inst, NULL);
+    SendMessageW(dedit, WM_SETFONT, (WPARAM)f, TRUE); SendMessageW(ok, WM_SETFONT, (WPARAM)f, TRUE); SendMessageW(cn, WM_SETFONT, (WPARAM)f, TRUE);
+    SendMessageW(dedit, EM_SETLIMITTEXT, 40, 0); SendMessageW(dedit, EM_SETSEL, 0, -1);
+    ddone = dok = FALSE; ShowWindow(dw, SW_SHOW); ForceFg(dw); SetFocus(dedit);
+    MSG m;
+    while (!ddone && GetMessageW(&m, NULL, 0, 0) > 0) { if (!IsDialogMessage(dw, &m)) { TranslateMessage(&m); DispatchMessageW(&m); } }
+    if (!ddone) PostQuitMessage(0);                                              // WM_QUIT во время ввода - отдать дальше
+    BOOL r2 = dok; if (r2) lstrcpynW(buf, dbuf, 64);
+    DestroyWindow(dw); dedit = NULL; return r2;
+}
+static void Rename(int num) {
+    Scene *sc = Load(num); if (!sc) { Toast(Tr(L_SC_FAIL)); return; }
+    wchar_t t[64]; lstrcpynW(t, sc->name, 64);
+    if (Ask(Tr(L_SC_NAME_T), t)) { lstrcpynW(sc->name, t, 64); if (Save(sc)) Say(L_SC_SAVED, num, sc->name); else Toast(Tr(L_SC_FAIL)); }
+    Free(sc);
+}
+static void EscAmp(const wchar_t *s, wchar_t *e, int cap) { int o = 0; for (; *s && o < cap - 2; s++) { if (*s == L'&') e[o++] = L'&'; e[o++] = *s; } e[o] = 0; }
+static HMENU Menu(int cur) {                                                    // cur - сцена, к которой относятся пункты «…текущую» (0 - нет)
+    Scan(); if (cur && Find(cur) < 0) cur = 0;
+    tgt = cur; HMENU m = CreatePopupMenu();
+    for (int i = 0; i < nl; i++) {
+        wchar_t e[200], nm[140], t[16]; wsprintfW(t, L"%d", lst[i].num); lstrcpyW(e, t);
+        if (lst[i].name[0]) { Cat(e, 200, L" \x00b7 "); EscAmp(lst[i].name, nm, 140); Cat(e, 200, nm); }
+        if (lst[i].num == g_scene) { Scene *sc = Load(lst[i].num); if (sc) { if (Differs(sc)) Cat(e, 200, L" *"); Free(sc); } }
+        if (lst[i].button) { wsprintfW(t, L"\t[%d]", lst[i].button); Cat(e, 200, t); }
+        AppendMenuW(m, MF_STRING | (lst[i].num == g_scene ? MF_CHECKED : 0), 1300 + i, e);
+    }
+    if (nl) AppendMenuW(m, MF_SEPARATOR, 0, NULL);
+    AppendMenuW(m, MF_STRING, 1370, Tr(L_SC_NEW));
+    if (nl) {
+        UINT g = cur ? 0 : MF_GRAYED; int cb = cur ? lst[Find(cur)].button : 0;
+        AppendMenuW(m, MF_STRING | g, 1371, Tr(L_SC_OVR)); AppendMenuW(m, MF_STRING | g, 1372, Tr(L_SC_REN));
+        HMENU bm = CreatePopupMenu();
+        for (int b = 0; b <= 5; b++) { wchar_t t[8]; wsprintfW(t, L"%d", b); AppendMenuW(bm, MF_STRING | (cb == b ? MF_CHECKED : 0), 1380 + b, b ? t : Tr(L_SC_BTN0)); }
+        AppendMenuW(m, MF_POPUP | g, (UINT_PTR)bm, Tr(L_SC_BTN));
+        AppendMenuW(m, MF_STRING | g, 1373, Tr(L_SC_DEL));
+        AppendMenuW(m, MF_SEPARATOR, 0, NULL);
+        AppendMenuW(m, MF_STRING | (g_rSceneBtn ? MF_CHECKED : 0), 1390, Tr(L_SC_SHOWBTN));
+    }
+    AppendMenuW(m, MF_STRING, 1391, Tr(L_SC_DIR));
+    return m;
+}
+static void Cmd(int c) {
+    if (c >= 1300 && c < 1364) { int i = c - 1300; if (i < nl) Do(lst[i].num); }
+    else if (c == 1370) SaveNew();
+    else if (c == 1371 && tgt) Overwrite(tgt);
+    else if (c == 1372 && tgt) Rename(tgt);
+    else if (c >= 1380 && c <= 1385 && tgt) SetButton(tgt, c - 1380);
+    else if (c == 1373 && tgt) Delete(tgt);
+    else if (c == 1390) { g_rSceneBtn = !g_rSceneBtn; IniSet(L"Overlay", L"SceneButtons", g_rSceneBtn ? L"1" : L"0"); }
+    else if (c == 1391) { wchar_t d[MAX_PATH]; lstrcpynW(d, g_dir, MAX_PATH); Cat(d, MAX_PATH, L"overlays"); CreateDirectoryW(d, NULL); Cat(d, MAX_PATH, L"\\scenes"); CreateDirectoryW(d, NULL); ShellExecuteW(NULL, L"open", d, NULL, NULL, SW_SHOWNORMAL); }
+}
+}   // namespace ScNs
+static void SceneRun(int n) { if (n) ScNs::Do(n); else ScNs::Next(); }
+static void SceneBtn(int b) { ScNs::ByBtn(b); }
 static HMENU OvMenu(void) {
     HMENU m = CreatePopupMenu(); ScanOv(); BOOL done[24]; memset(done, 0, sizeof done);
     AppendMenuW(m, MF_STRING | (g_rOvOn ? MF_CHECKED : 0), 69, Tr(L_REC_OV_ON));     // общий выключатель оверлеев: и в записи, и на экране; режимы пресетов не меняет
@@ -9871,6 +10167,7 @@ static HMENU Menu(void) {
     AppendMenuW(m, MF_SEPARATOR, 0, NULL);
     AppendMenuW(m, MF_POPUP, (UINT_PTR)MicMenu(), Tr(L_REC_MIC));
     AppendMenuW(m, MF_POPUP, (UINT_PTR)OvMenu(), Tr(L_REC_OV));
+    AppendMenuW(m, MF_POPUP, (UINT_PTR)ScNs::Menu(g_scene), Tr(L_SC_MENU));
     AppendMenuW(m, MF_STRING, 63, Tr(L_REC_OV_CFG));
     AppendMenuW(m, MF_SEPARATOR, 0, NULL);
     static const int f[3] = {15, 30, 60};
@@ -9917,6 +10214,7 @@ static void Cmd(int c) {
         if (i < npre && j == 4 && pre[i].cam) CcNs::Open(i);
         else if (i < npre && j < 3) { OvCfg *g = OvCfgGet(pre[i].stem, TRUE); if (g) { g->mode = j; OvCfgSave(g); ShowSync(); if (j) Toast(Tr(L_REC_OV_WARN)); } }
     }
+    else if (c >= 1300 && c < 1500) ScNs::Cmd(c);
     else if (c == 25) { wchar_t d[MAX_PATH]; Dir(d); CreateDirectoryW(d, NULL); ShellExecuteW(NULL, L"open", d, NULL, NULL, SW_SHOWNORMAL); }
 }
 }   // namespace RecNs
@@ -10853,6 +11151,8 @@ static void MacroToggle(DWORD mods) {                                           
 static void RecOpen(void) { RecNs::Open(); }
 static void RecAudioOpen(void) { RecNs::OpenAudio(); }
 static void RecShowSync(void) { RecNs::ShowSync(); }
+static void RecScene(int n) { RecNs::SceneRun(n); }
+static void RecSceneBtn(int b) { RecNs::SceneBtn(b); }
 static BOOL RecBusy(void) { return RecNs::recording; }
 static void RecMark(void) { RecNs::Mark(); }
 
@@ -14095,12 +14395,12 @@ static void RemStart(void) { RemNs::Start(); }
    keep: после выбора меню открывается снова на том же пункте (переключатели настроек). */
 static BOOL KeepAll(int) { return TRUE; }
 static BOOL KeepNone(int) { return FALSE; }
-static BOOL RecKeep(int c) { return c >= 1090 ? TRUE : c >= 300 ? (c - 300) % 8 < 4 : c != 25 && c != 61 && c != 63 && c != 68; }   // папки и окно настройки оверлеев - закрыть меню
+static BOOL RecKeep(int c) { return c >= 1300 ? (c < 1370 || (c >= 1380 && c <= 1385) || c == 1390) : c >= 1090 ? TRUE : c >= 300 ? (c - 300) % 8 < 4 : c != 25 && c != 61 && c != 63 && c != 68; }   // папки и окно настройки оверлеев - закрыть меню
 static BOOL VolKeep(int c) { return c != 601; }
 static BOOL TmKeep(int) { return FALSE; }
 static void HidCmd(int c) { ShowHidden(c - 200); }
 static const struct MenuMod { int lo, hi; void (*cmd)(int); BOOL (*keep)(int); } kMenuMods[] = {
-    {20, 69, RecNs::Cmd, RecKeep}, {300, 500, RecNs::Cmd, RecKeep}, {1090, 1280, RecNs::Cmd, RecKeep},                // запись: настройки, микрофоны 30..47, мониторы 50..57, оверлеи
+    {20, 69, RecNs::Cmd, RecKeep}, {300, 500, RecNs::Cmd, RecKeep}, {1090, 1280, RecNs::Cmd, RecKeep}, {1300, 1500, RecNs::Cmd, RecKeep},                // запись: настройки, микрофоны 30..47, мониторы 50..57, оверлеи
     {200, 232, HidCmd, KeepNone}, {1000, 1064, QrCmd, KeepNone},          // скрытые окна; быстрый запуск ([QuickRun], до 64)                                                   // скрытые окна (g_hid[32])
     {600, 700, VolNs::Cmd, VolKeep}, {700, 760, DupNs::Cmd, KeepAll},
     {899, 964, SchCmd, KeepAll}, {TM_ID, TM_ID + 80, TmCommand, TmKeep},
