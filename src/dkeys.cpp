@@ -5834,7 +5834,7 @@ static void Sync(void) {                                                        
     g_nid.hIcon = (need && g_iconRec) ? g_iconRec : g_icon;
     if (g_nid.hWnd) Shell_NotifyIconW(NIM_MODIFY, &g_nid);
 }
-static void Yield(const wchar_t *k) {                                               // регистратор отпускает камеру (ключ k), не занимая её за кого-то
+static void Unhold(const wchar_t *k) {                                               // регистратор отпускает камеру (ключ k), не занимая её за кого-то
     if (!csInit) return;
     for (int i = 0; i < 40; i++) {
         if (TryEnterCriticalSection(&cs)) {
@@ -5845,7 +5845,7 @@ static void Yield(const wchar_t *k) {                                           
     }
 }
 static void Give(const wchar_t *name) {                                              // окно превью берёт камеру: регистратор её отпускает
-    wchar_t k[64]; CrKey(name, k); lstrcpynW(g_camBusy, k, 80); Yield(k);
+    wchar_t k[64]; CrKey(name, k); lstrcpynW(g_camBusy, k, 80); Unhold(k);
 }
 /* --- окно настроек --- */
 static HWND eInt, eDir, eLim, eQ, eFree, eFrom, eTo, eMot, kDark, kStamp; static CamRec *dc_; static HFONT dfnt;
@@ -5918,11 +5918,260 @@ static void Toggle(const wchar_t *camName) {
 }
 static BOOL On(const wchar_t *camName) { CamRec *c = CrGet(camName, FALSE); return c && c->on; }
 }   // namespace CamRecNs
-static void CamRecYield(const wchar_t *name) { CamRecNs::Give(name); }
+static void CamRecYield(const wchar_t *name) { CamRecNs::Give(name); wchar_t k[64]; CrKey(name, k); CamSrcYield(k); }       // окно «Вебкамера» берёт камеру: регистратор и оверлей камеры её отпускают
 static void CamRecSync(void) { CamRecNs::Sync(); }
 static void CamRecToggle(const wchar_t *n) { CamRecNs::Toggle(n); }
 static void CamRecDlg(const wchar_t *n) { CamRecNs::Dlg(n); }
 static BOOL CamRecOn(const wchar_t *n) { return CamRecNs::On(n); }
+
+/* ---------- источник кадров для оверлея камеры (plan_cam_overlay.md, этап 4) ----------
+   Один источник на камеру (ключ CrKey), общий для всех пресетов этой камеры; счётчик ссылок (Acq/Rel). Свой поток (CamSrcNs::Mgr) открывает и закрывает граф:
+   камера -> SampleGrabber RGB24 (callback BufferCB копирует последний кадр) -> NullRenderer. Если камеру держит окно «Вебкамера» (g_camBusy), своего графа нет:
+   кадры приходят из FrameCb окна (CamSrcFeed). Регистратор камеры отпускает её сам (CamRecNs::Yield). Нет ссылок - граф закрывается через LINGER мс (частые ShowSync не открывают камеру заново).
+   Потребитель берёт кадр функцией Pull (масштабирует cover прямо в буфер оверлея); камера занята / не открылась / кадры не идут - Pull возвращает -1, рисуется заглушка. */
+namespace CamSrcNs {
+#define SRC_N 6
+#define SRC_LINGER 2500
+struct Src;
+static void CbPut(int i, const BYTE *b, long n);
+template<int I> struct Cb : public ISampleGrabberCB {            // без полей (статическая инициализация без CRT): номер источника - параметр шаблона
+    STDMETHODIMP QueryInterface(REFIID r, void **p) { if (IsEqualIID(r, IID_IUnknown) || IsEqualIID(r, IID_ISampleGrabberCB)) { *p = this; return S_OK; } *p = NULL; return E_NOINTERFACE; }
+    STDMETHODIMP_(ULONG) AddRef() { return 2; }
+    STDMETHODIMP_(ULONG) Release() { return 1; }
+    STDMETHODIMP SampleCB(double, IMediaSample *) { return S_OK; }
+    STDMETHODIMP BufferCB(double, BYTE *b, long n) { CbPut(I, b, n); return S_OK; }
+};
+struct Src {
+    int ref; wchar_t key[64], dev[80]; int wantW, wantH, resW, resH;
+    BOOL own, win; DWORD idle0, nextTry;                       // own: свой граф открыт; win: кадры из графа окна
+    IGraphBuilder *gb; ICaptureGraphBuilder2 *cg; IBaseFilter *cap, *sgf, *nr; ISampleGrabber *sg; IMediaControl *mc;
+    int gw, gh; BOOL gtop;                                     // формат своего графа
+    CRITICAL_SECTION fcs; BYTE *buf; long bcap; int w, h; BOOL top; DWORD frame, lastT;     // последний кадр (под fcs)
+};
+static Src sr[SRC_N]; static CRITICAL_SECTION tcs, ocs; static HANDLE th, wake; static volatile LONG stopF, st;     // tcs - таблица, ocs - открытие/закрытие графов
+static void Init(void) {
+    if (InterlockedCompareExchange(&st, 1, 0) == 0) {
+        InitializeCriticalSection(&tcs); InitializeCriticalSection(&ocs); wake = CreateEventW(NULL, FALSE, FALSE, NULL);
+        for (int i = 0; i < SRC_N; i++) { InitializeCriticalSection(&sr[i].fcs); }
+        st = 2;
+    } else while (st != 2) Sleep(0);
+}
+static void Put(Src *q, const BYTE *b, long n, int w, int h, BOOL top) {
+    long need = (long)((w * 3 + 3) & ~3) * h; if (w <= 0 || h <= 0 || n < need) return;
+    EnterCriticalSection(&q->fcs);
+    if (need > q->bcap) { Free(q->buf); q->buf = (BYTE *)Alloc(need); q->bcap = q->buf ? need : 0; }
+    if (q->buf) { memcpy(q->buf, b, need); q->w = w; q->h = h; q->top = top; q->frame++; q->lastT = GetTickCount(); }
+    LeaveCriticalSection(&q->fcs);
+}
+static void CbPut(int i, const BYTE *b, long n) { Src *s = &sr[i]; { static int cnt; if (cnt++ % 30 == 0) Log(L"DBG cbput %d n=%ld gw=%d gh=%d", i, n, s->gw, s->gh); } if (n > 0 && s->gw > 0) Put(s, b, n, s->gw, s->gh, s->gtop); }
+static Cb<0> cb0; static Cb<1> cb1; static Cb<2> cb2; static Cb<3> cb3; static Cb<4> cb4; static Cb<5> cb5;
+static ISampleGrabberCB *const cbs[SRC_N] = { &cb0, &cb1, &cb2, &cb3, &cb4, &cb5 };
+static void Feed(const BYTE *b, long n, int w, int h, BOOL top) { if (st == 2) for (int i = 0; i < SRC_N; i++) if (sr[i].win) Put(&sr[i], b, n, w, h, top); }
+static void Close(Src *s) {                                    // под ocs
+    if (s->own) Log(L"cam src %s: close", s->key);
+    if (s->mc) s->mc->Stop();
+    if (s->sg) s->sg->SetCallback(NULL, 1);
+    if (s->sg) s->sg->Release(); if (s->mc) s->mc->Release(); if (s->nr) s->nr->Release(); if (s->sgf) s->sgf->Release();
+    if (s->cg) s->cg->Release(); if (s->gb) s->gb->Release(); if (s->cap) s->cap->Release();
+    s->sg = NULL; s->mc = NULL; s->nr = s->sgf = s->cap = NULL; s->cg = NULL; s->gb = NULL; s->own = FALSE; s->gw = s->gh = 0;
+    EnterCriticalSection(&s->fcs); Free(s->buf); s->buf = NULL; s->bcap = 0; s->lastT = 0; LeaveCriticalSection(&s->fcs);
+}
+static BOOL CapInfo(IAMStreamConfig *c, int i, BYTE *caps, int *w, int *h, LONGLONG *iv) {
+    AM_MEDIA_TYPE *mt; if (c->GetStreamCaps(i, &mt, caps) != S_OK) return FALSE;
+    BOOL ok = FALSE;
+    if (mt->formattype == FORMAT_VideoInfo && mt->cbFormat >= sizeof(VIDEOINFOHEADER)) {
+        VIDEOINFOHEADER *vi = (VIDEOINFOHEADER *)mt->pbFormat; *w = vi->bmiHeader.biWidth; *h = vi->bmiHeader.biHeight; if (*h < 0) *h = -*h;
+        *iv = ((VIDEO_STREAM_CONFIG_CAPS *)caps)->MinFrameInterval; if (*iv <= 0) *iv = vi->AvgTimePerFrame; if (*iv <= 0) *iv = 333333;
+        ok = *w > 0 && *h > 0;
+    }
+    FreeMT(mt); return ok;
+}
+static void PickFmt(ICaptureGraphBuilder2 *cg, IBaseFilter *cap, Src *s) {      // resolution из пресета; иначе наименьшее, не меньше нужного размера; иначе самое большое. Из режимов размера - с самой высокой частотой
+    IAMStreamConfig *c = NULL;
+    if (FAILED(cg->FindInterface(&PIN_CATEGORY_PREVIEW, &MEDIATYPE_Video, cap, IID_IAMStreamConfig, (void **)&c))) cg->FindInterface(&PIN_CATEGORY_CAPTURE, &MEDIATYPE_Video, cap, IID_IAMStreamConfig, (void **)&c);
+    if (!c) return;
+    int n = 0, sz = 0; BYTE caps[512]; c->GetNumberOfCapabilities(&n, &sz);
+    if (sz <= (int)sizeof caps) {
+        int w, h, bi = -1; LONGLONG iv, biv = 0; long long barea = 0, rank = 0; BOOL exact = FALSE;
+        if (s->resW > 0) for (int i = 0; i < n && !exact; i++) if (CapInfo(c, i, caps, &w, &h, &iv) && w == s->resW && h == s->resH) exact = TRUE;
+        if (s->resW > 0 && !exact) Log(L"cam src %s: resolution %dx%d not offered - auto", s->key, s->resW, s->resH);
+        for (int i = 0; i < n; i++) {
+            if (!CapInfo(c, i, caps, &w, &h, &iv)) continue;
+            long long area = (long long)w * h, rk; BOOL better;
+            if (exact) { if (w != s->resW || h != s->resH) continue; rk = 3; }
+            else rk = (w >= s->wantW && h >= s->wantH) ? 2 : 1;
+            if (bi < 0 || rk > rank) better = TRUE;
+            else if (rk < rank) better = FALSE;
+            else if (rk == 2 && area != barea) better = area < barea;
+            else if (rk == 1 && area != barea) better = area > barea;
+            else better = iv < biv;
+            if (better) { bi = i; rank = rk; barea = area; biv = iv; }
+        }
+        AM_MEDIA_TYPE *mt;
+        if (bi >= 0 && c->GetStreamCaps(bi, &mt, caps) == S_OK) {
+            if (mt->formattype == FORMAT_VideoInfo && mt->cbFormat >= sizeof(VIDEOINFOHEADER)) ((VIDEOINFOHEADER *)mt->pbFormat)->AvgTimePerFrame = biv;
+            c->SetFormat(mt); FreeMT(mt);
+        }
+    }
+    c->Release();
+}
+static BOOL Open(Src *s) {                                     // под ocs; не вышло - граф закрыт
+    CamRecNs::Unhold(s->key);                                   // регистратор камеры (если держит) отпускает её
+    s->cap = CamRecNs::Find(s->key); if (!s->cap) return FALSE;
+    BOOL ok = SUCCEEDED(CoCreateInstance(CLSID_FilterGraph, NULL, CLSCTX_INPROC_SERVER, IID_IGraphBuilder, (void **)&s->gb))
+           && SUCCEEDED(CoCreateInstance(CLSID_CaptureGraphBuilder2, NULL, CLSCTX_INPROC_SERVER, IID_ICaptureGraphBuilder2, (void **)&s->cg))
+           && SUCCEEDED(CoCreateInstance(CLSID_SampleGrabber, NULL, CLSCTX_INPROC_SERVER, IID_IBaseFilter, (void **)&s->sgf))
+           && SUCCEEDED(s->sgf->QueryInterface(IID_ISampleGrabber, (void **)&s->sg))
+           && SUCCEEDED(CoCreateInstance(CamRecNs::CLSID_NullRenderer, NULL, CLSCTX_INPROC_SERVER, IID_IBaseFilter, (void **)&s->nr));
+    if (ok) {
+        s->cg->SetFiltergraph(s->gb); s->gb->AddFilter(s->cap, L"Cam"); s->gb->AddFilter(s->sgf, L"Grab"); s->gb->AddFilter(s->nr, L"Null");
+        PickFmt(s->cg, s->cap, s);
+        AM_MEDIA_TYPE mt; memset(&mt, 0, sizeof mt); mt.majortype = MEDIATYPE_Video; mt.subtype = MEDIASUBTYPE_RGB24;
+        s->sg->SetMediaType(&mt); s->sg->SetBufferSamples(FALSE); s->sg->SetOneShot(FALSE); s->sg->SetCallback(cbs[s - sr], 1);
+        ok = SUCCEEDED(s->cg->RenderStream(&PIN_CATEGORY_PREVIEW, &MEDIATYPE_Video, s->cap, s->sgf, s->nr))
+          || SUCCEEDED(s->cg->RenderStream(&PIN_CATEGORY_CAPTURE, &MEDIATYPE_Video, s->cap, s->sgf, s->nr));
+    }
+    if (ok) {
+        AM_MEDIA_TYPE cmt; memset(&cmt, 0, sizeof cmt); ok = FALSE;
+        if (SUCCEEDED(s->sg->GetConnectedMediaType(&cmt)) && cmt.formattype == FORMAT_VideoInfo && cmt.cbFormat >= sizeof(VIDEOINFOHEADER)) {
+            VIDEOINFOHEADER *vi = (VIDEOINFOHEADER *)cmt.pbFormat; s->gw = vi->bmiHeader.biWidth; s->gh = vi->bmiHeader.biHeight; s->gtop = s->gh < 0; if (s->gh < 0) s->gh = -s->gh;
+            ok = s->gw > 0 && s->gh > 0;
+        }
+        if (cmt.cbFormat) CoTaskMemFree(cmt.pbFormat);
+        if (cmt.pUnk) cmt.pUnk->Release();
+    }
+    if (ok) { HRESULT h1 = s->sg->SetCallback(cbs[s - sr], 1), h2 = s->gb->QueryInterface(IID_IMediaControl, (void **)&s->mc), h3 = s->mc ? s->mc->Run() : -1; Log(L"DBG cb %x qi %x run %x", h1, h2, h3); ok = SUCCEEDED(h2) && SUCCEEDED(h3); }
+    if (!ok) { Close(s); return FALSE; }
+    s->own = TRUE; Log(L"cam src %s: open %dx%d", s->key, s->gw, s->gh);
+    return TRUE;
+}
+static DWORD WINAPI Mgr(LPVOID) {
+    CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    while (!stopF) {
+        BOOL active = FALSE; LONG nsub = 0; DWORD now = GetTickCount();
+        for (int i = 0; i < SRC_N && !stopF; i++) {
+            Src *s = &sr[i]; wchar_t key[64];
+            EnterCriticalSection(&tcs);
+            int ref = s->ref; BOOL own = s->own; lstrcpynW(key, s->key, 64);
+            BOOL busy = key[0] && !lstrcmpiW(g_camBusy, key);                  // окно «Вебкамера» держит эту камеру
+            s->win = ref > 0 && busy;
+            BOOL stay = ref > 0 || (own && (int)(now - s->idle0) < SRC_LINGER);
+            LeaveCriticalSection(&tcs);
+            if (s->win) nsub++;
+            if (own && (busy || !stay)) { EnterCriticalSection(&ocs); if (s->own) Close(s); LeaveCriticalSection(&ocs); own = FALSE; }
+            else if (!own && ref > 0 && !busy && (int)(now - s->nextTry) >= 0) {
+                EnterCriticalSection(&ocs);
+                if (!s->own && lstrcmpiW(g_camBusy, key)) { if (Open(s)) own = TRUE; else { s->nextTry = GetTickCount() + 4000; Log(L"cam src %s: not opened (busy?) - placeholder", key); } }
+                LeaveCriticalSection(&ocs);
+            }
+            if (ref > 0 || own) active = TRUE;
+        }
+        g_srcSub = nsub;
+        WaitForSingleObject(wake, active ? 100 : INFINITE);
+    }
+    EnterCriticalSection(&ocs); for (int i = 0; i < SRC_N; i++) if (sr[i].own) Close(&sr[i]); LeaveCriticalSection(&ocs);
+    g_srcSub = 0; CoUninitialize(); return 0;
+}
+static void FirstKey(wchar_t *key) {                           // ключ первой камеры системы
+    ICreateDevEnum *de; IEnumMoniker *em; key[0] = 0;
+    if (FAILED(CoCreateInstance(CLSID_SystemDeviceEnum, NULL, CLSCTX_INPROC_SERVER, IID_ICreateDevEnum, (void **)&de))) return;
+    if (de->CreateClassEnumerator(CLSID_VideoInputDeviceCategory, &em, 0) == S_OK) {
+        IMoniker *mk;
+        if (em->Next(1, &mk, NULL) == S_OK) {
+            IPropertyBag *pb; wchar_t nm[80] = L"";
+            if (SUCCEEDED(mk->BindToStorage(NULL, NULL, IID_IPropertyBag, (void **)&pb))) {
+                VARIANT v; VariantInit(&v);
+                if (SUCCEEDED(pb->Read(L"FriendlyName", &v, NULL)) && v.vt == VT_BSTR) lstrcpynW(nm, v.bstrVal, 80);
+                VariantClear(&v); pb->Release();
+            }
+            if (!nm[0]) lstrcpyW(nm, Tr(L_CAM_NAME));
+            CrKey(nm, key); mk->Release();
+        }
+        em->Release();
+    }
+    de->Release();
+}
+/* взять источник камеры dev ("" - [Camera] Device, потом первая камера); want - нужный размер на экране, res - разрешение из пресета (0 - авто). Возврат: номер (>0) или 0 - камеры нет */
+static int Acq(const wchar_t *dev, int wantW, int wantH, int resW, int resH) {
+    Init();
+    wchar_t key[64]; key[0] = 0;
+    if (dev[0]) CrKey(dev, key); else if (g_cfgCamDev[0]) CrKey(g_cfgCamDev, key); else FirstKey(key);
+    if (!key[0]) { Log(L"cam src: no camera"); return 0; }
+    EnterCriticalSection(&tcs);
+    int id = -1;
+    for (int i = 0; i < SRC_N; i++) if ((sr[i].ref > 0 || sr[i].own) && !lstrcmpiW(sr[i].key, key)) { id = i; break; }
+    if (id < 0) for (int i = 0; i < SRC_N; i++) if (!sr[i].ref && !sr[i].own) {
+        id = i; Src *s = &sr[i]; lstrcpynW(s->key, key, 64); lstrcpynW(s->dev, dev, 80); s->wantW = s->wantH = s->resW = s->resH = 0; s->win = FALSE; s->nextTry = 0; break;
+    }
+    if (id >= 0) {
+        Src *s = &sr[id]; s->ref++;
+        if (wantW > s->wantW) s->wantW = wantW; if (wantH > s->wantH) s->wantH = wantH;
+        if (resW > 0 && resH > 0 && !s->resW) { s->resW = resW; s->resH = resH; }
+        if (!th) { stopF = 0; th = CreateThread(NULL, 0, Mgr, NULL, 0, NULL); }
+    }
+    LeaveCriticalSection(&tcs);
+    if (id >= 0) SetEvent(wake);
+    return id + 1;
+}
+static void Rel(int id) {
+    if (id <= 0 || st != 2) return;
+    EnterCriticalSection(&tcs);
+    if (sr[id - 1].ref > 0 && --sr[id - 1].ref == 0) sr[id - 1].idle0 = GetTickCount();
+    LeaveCriticalSection(&tcs);
+    SetEvent(wake);
+}
+static void Drop(const wchar_t *key) {                         // окно «Вебкамера» берёт камеру: свой граф закрывается (подписка на кадры окна включит менеджер)
+    if (st != 2) return;
+    EnterCriticalSection(&ocs);
+    for (int i = 0; i < SRC_N; i++) if (sr[i].own && !lstrcmpiW(sr[i].key, key)) Close(&sr[i]);
+    LeaveCriticalSection(&ocs);
+}
+static void Stop(void) { if (th) { stopF = 1; SetEvent(wake); WaitForSingleObject(th, 10000); CloseHandle(th); th = NULL; } }
+static void Smp(const BYTE *buf, int ss, int w, int h, BOOL top, int sx, int sy, int *r, int *g, int *b) {      // билинейная выборка в 16.16
+    int mx = (w - 1) << 16, my = (h - 1) << 16;
+    if (sx < 0) sx = 0; if (sx > mx) sx = mx; if (sy < 0) sy = 0; if (sy > my) sy = my;
+    int ix = sx >> 16, fx = (sx >> 8) & 255, iy = sy >> 16, fy = (sy >> 8) & 255, ix1 = ix + 1 < w ? ix + 1 : ix, iy1 = iy + 1 < h ? iy + 1 : iy;
+    const BYTE *r0 = buf + (size_t)(top ? iy : h - 1 - iy) * ss, *r1 = buf + (size_t)(top ? iy1 : h - 1 - iy1) * ss;
+    for (int c = 0; c < 3; c++) {
+        int a = r0[ix * 3 + c] * (256 - fx) + r0[ix1 * 3 + c] * fx, d = r1[ix * 3 + c] * (256 - fx) + r1[ix1 * 3 + c] * fx;
+        int v = (a * (256 - fy) + d * fy) >> 16;
+        if (c == 0) *b += v; else if (c == 1) *g += v; else *r += v;                    // кадр RGB24 хранится как B,G,R
+    }
+}
+static void Scale(Src *s, DWORD *dst, int W, int H) {          // cover: кадр по центру заполняет W×H (под fcs); при уменьшении ×2 по 2×2 выборки
+    int w = s->w, h = s->h, ss = (w * 3 + 3) & ~3, cw = w, ch = h;
+    long long a = (long long)w * H, b2 = (long long)h * W;
+    if (a > b2) cw = (int)(b2 / H); else ch = (int)(a / W);
+    if (cw < 1) cw = 1; if (ch < 1) ch = 1;
+    int x0 = (w - cw) / 2, y0 = (h - ch) / 2, stx = (int)(((long long)cw << 16) / W), sty = (int)(((long long)ch << 16) / H);
+    int n = (stx >= 114688 || sty >= 114688) ? 2 : 1;
+    for (int Y = 0; Y < H; Y++) for (int X = 0; X < W; X++) {
+        int r = 0, g = 0, b = 0;
+        for (int j = 0; j < n; j++) {
+            int sy = (int)(((long long)y0 << 16) + ((long long)(2 * (Y * n + j) + 1) * sty) / (2 * n) - 32768);
+            for (int i = 0; i < n; i++) {
+                int sx = (int)(((long long)x0 << 16) + ((long long)(2 * (X * n + i) + 1) * stx) / (2 * n) - 32768);
+                Smp(s->buf, ss, w, h, s->top, sx, sy, &r, &g, &b);
+            }
+        }
+        if (n == 2) { r >>= 2; g >>= 2; b >>= 2; }
+        dst[(size_t)Y * W + X] = 0xFF000000 | ((DWORD)r << 16) | ((DWORD)g << 8) | (DWORD)b;
+    }
+}
+/* новый кадр -> dst (PARGB W×H, непрозрачный). Возврат: 1 - записан; 0 - кадр тот же (*frame); -1 - кадров нет / камера занята / застыла (заглушка) */
+static int Pull(int id, DWORD *dst, int W, int H, DWORD *frame) {
+    if (id <= 0 || st != 2) return -1;
+    Src *s = &sr[id - 1]; int r = -1;
+    EnterCriticalSection(&s->fcs);
+    if (s->buf && s->w > 0 && s->frame && (int)(GetTickCount() - s->lastT) < 2500) {
+        if (s->frame == *frame) r = 0; else { Scale(s, dst, W, H); *frame = s->frame; r = 1; }
+    }
+    LeaveCriticalSection(&s->fcs);
+    return r;
+}
+}   // namespace CamSrcNs
+static void CamSrcFeed(const BYTE *b, long n, int w, int h, BOOL top) { CamSrcNs::Feed(b, n, w, h, top); }
+static void CamSrcYield(const wchar_t *key) { CamSrcNs::Drop(key); }
 
 /* ---------- секундомер и таймер: только цифры на экране, окно без рамки ---------- */
 #define TM_ID 0x7000
@@ -7357,6 +7606,7 @@ struct OvCam {                                                       // пара
     int bw, bcol, bop;                                               // border: толщина, цвет 0xRRGGBB, непрозрачность %
     int shSize, shOp, shX, shY;                                      // shadow
     int opacity, angle, fps, resW, resH;                             // resolution ШxВ (0 - авто)
+    int src;                                                         // источник кадров CamSrcNs (номер, 0 - нет); берётся в OvLoad, отпускается в OvFree
 };
 struct Ov { OvPre *pr; OvCfg *c; int cw, ch, n; OvEl *el; GpImage *img; OvCam *cam; };
 #define NOVL 6                                                       // сколько оверлеев одновременно
@@ -7475,7 +7725,9 @@ static BOOL OvLoad(OvPre *p, OvCfg *c, Ov *o) {
     if (p->cam) {                                                    // камера: рисовать пока нечего (этап 1), только размер
         OvCam *cm = (OvCam *)Alloc(sizeof(OvCam)); if (!cm) { Free(s); return FALSE; }
         CamParse(s, e, cm); Free(s);
-        o->cam = cm; o->cw = cm->w; o->ch = cm->h; CamInvalidate(p->stem); return TRUE;
+        o->cam = cm; o->cw = cm->w; o->ch = cm->h; CamInvalidate(p->stem);
+        if (g_rOvOn) cm->src = CamSrcNs::Acq(cm->dev, (int)(cm->w * c->sc / 100.f + 0.5f), (int)(cm->h * c->sc / 100.f + 0.5f), cm->resW, cm->resH);     // камера открывается, пока пресет виден; Record=0 - заглушка
+        return TRUE;
     }
     if ((q = JFind(s, e, "overlay_width"))) o->cw = JInt(q, e);
     if ((q = JFind(s, e, "overlay_height"))) o->ch = JInt(q, e);
@@ -7513,13 +7765,13 @@ static BOOL OvLoad(OvPre *p, OvCfg *c, Ov *o) {
     if (!o->n || !o->img) { Free(o->el); o->el = NULL; if (o->img) GdipDisposeImage(o->img); o->img = NULL; return FALSE; }
     return TRUE;
 }
-static void OvFree(Ov *o) { Free(o->cam); o->cam = NULL; Free(o->el); o->el = NULL; if (o->img) GdipDisposeImage(o->img); o->img = NULL; }
+static void OvFree(Ov *o) { if (o->cam) CamSrcNs::Rel(o->cam->src); Free(o->cam); o->cam = NULL; Free(o->el); o->el = NULL; if (o->img) GdipDisposeImage(o->img); o->img = NULL; }
 /* --- камера: готовый буфер оверлея (общий кэш для потока записи, экранных окон и редактора) ---
    Один слот на пресет (по имени). Слои размера «изображение W×H»: mask (альфа маски, 8 бит), img (PARGB: заглушка, на этапе 5 - живой кадр; всегда уже × маска).
    Слои размера «с полями LW×LH» (рамка и тень выходят за изображение): sr (готовые тень + рамка, PARGB) и px (итог: sr, поверх img, × opacity).
    Точка привязки (x,y из ini) и cw/ch остаются у самого изображения W×H; слой рисуется со сдвигом -(pl,pt) (поля слева/сверху). Размер с полями и сдвиг даёт OvDim.
    Пересчёт - при смене размера «пресет × масштаб», параметров, и после OvLoad (CamInvalidate: файл маски или json могли измениться). */
-struct CamBuf { wchar_t stem[64], mfile[64]; int key[12]; int W, H, LW, LH, pl, pt; BYTE *mask; DWORD *img, *sr, *px; DWORD frame; };
+struct CamBuf { wchar_t stem[64], mfile[64]; int key[12]; int W, H, LW, LH, pl, pt; BYTE *mask; DWORD *img, *sr, *px, *ph; DWORD frame, lastT; BOOL live; };   // ph - заглушка (img до живого кадра); frame - номер последнего взятого кадра источника, live - в img живой кадр, lastT - когда (fps)
 static CamBuf camBuf[8]; static CRITICAL_SECTION camCs; static volatile LONG camSt;
 static void CamLock(void) {
     if (InterlockedCompareExchange(&camSt, 1, 0) == 0) { InitializeCriticalSection(&camCs); camSt = 2; }
@@ -7729,9 +7981,16 @@ static void CamCompose(CamBuf *b, int opacity) {                         // px =
         }
     }
 }
+static void CamMulMask(DWORD *img, const BYTE *mask, SIZE_T n) {          // img (PARGB, непрозрачный) × альфа маски
+    for (SIZE_T i = 0; i < n; i++) {
+        DWORD m = mask[i], p = img[i]; if (m == 255) continue; if (!m) { img[i] = 0; continue; }
+        DWORD r = 0; for (int sh = 0; sh < 32; sh += 8) { DWORD x = ((p >> sh) & 255) * m + 128; r |= ((x + (x >> 8)) >> 8) << sh; }
+        img[i] = r;
+    }
+}
 static void CamBuild(CamBuf *b, Ov *o, const CamGeo *G) {                 // маска (файл или shape) + заглушка (серый × маска, по центру логотип DK) + тень/рамка + итог
     OvCam *c = o->cam; int W = G->W, H = G->H, LW = G->LW, LH = G->LH; SIZE_T n = (SIZE_T)W * H;
-    Free(b->mask); Free(b->img); Free(b->sr); Free(b->px); b->mask = NULL; b->img = b->sr = b->px = NULL;
+    Free(b->mask); Free(b->img); Free(b->sr); Free(b->px); Free(b->ph); b->mask = NULL; b->img = b->sr = b->px = b->ph = NULL; b->frame = b->lastT = 0; b->live = FALSE;
     b->W = W; b->H = H; b->LW = LW; b->LH = LH; b->pl = G->pl; b->pt = G->pt; b->key[0] = 0;
     b->mask = (BYTE *)Alloc(n); b->img = (DWORD *)Alloc(n * 4); b->px = (DWORD *)Alloc((SIZE_T)LW * LH * 4);
     if (G->bw || G->sh) b->sr = (DWORD *)Alloc((SIZE_T)LW * LH * 4);
@@ -7754,11 +8013,8 @@ static void CamBuild(CamBuf *b, Ov *o, const CamGeo *G) {                 // м�
         GdipFlush(g, FlushIntentionSync);
     }
     if (g) GdipDeleteGraphics(g); if (bm) GdipDisposeImage((GpImage *)bm);
-    for (SIZE_T i = 0; i < n; i++) {                                     // img × маска
-        DWORD m = b->mask[i], p = b->img[i]; if (m == 255) continue; if (!m) { b->img[i] = 0; continue; }
-        DWORD r = 0; for (int sh = 0; sh < 32; sh += 8) { DWORD x = ((p >> sh) & 255) * m + 128; r |= ((x + (x >> 8)) >> 8) << sh; }
-        b->img[i] = r;
-    }
+    CamMulMask(b->img, b->mask, n);
+    b->ph = (DWORD *)Alloc(n * 4); if (b->ph) memcpy(b->ph, b->img, n * 4);
     if (b->sr) CamFx(b, G, c);
     CamCompose(b, c->opacity);
 }
@@ -7772,6 +8028,11 @@ static void CamDraw(GpGraphics *g, Ov *o, float ox, float oy, float s) {  // ox,
     if (!b) { for (int i = 0; i < 8; i++) if (!camBuf[i].px) { old = &camBuf[i]; break; } b = old; lstrcpynW(b->stem, o->pr->stem, 64); b->key[0] = 0; }   // нет слота - занять первый (не больше 6 камер, NOVL)
     if (!b->px || memcmp(b->key, key, sizeof key) || lstrcmpW(b->mfile, c->mask)) {
         CamBuild(b, o, &G); memcpy(b->key, key, sizeof key); lstrcpynW(b->mfile, c->mask, 64);
+    }
+    if (b->px && c->src && (!c->fps || (int)(GetTickCount() - b->lastT) >= 1000 / c->fps)) {       // живой кадр: только при новом номере (и не чаще fps); пока кадров нет - остаётся заглушка
+        int r = CamSrcNs::Pull(c->src, b->img, G.W, G.H, &b->frame);       // cover без обработки (этап 5 добавит rotate/mirror/crop/adjust/chroma)
+        if (r > 0) { CamMulMask(b->img, b->mask, (SIZE_T)G.W * G.H); b->live = TRUE; b->lastT = GetTickCount(); CamCompose(b, c->opacity); }
+        else if (r < 0 && b->live) { if (b->ph) memcpy(b->img, b->ph, (SIZE_T)G.W * G.H * 4); b->live = FALSE; b->frame = 0; CamCompose(b, c->opacity); }     // камера пропала / застыла - заглушка
     }
     if (b->px) {
         GpBitmap *bm = NULL; GdipCreateBitmapFromScan0(b->LW, b->LH, b->LW * 4, PixelFormat32bppPARGB, (BYTE *)b->px, &bm);
@@ -8542,6 +8803,7 @@ static LRESULT CALLBACK OvProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     OvWin *z = &ocw[i];
     switch (m) {
     case WM_ERASEBKGND: return 1;
+    case WM_TIMER: if (z->o.cam && GetCapture() != h) OvPaint(i); return 0;           // живая камера в редакторе
     case WM_LBUTTONDOWN: {
         RECT r; GetClientRect(h, &r); int x = (short)LOWORD(l), y = (short)HIWORD(l), W = r.right, H = r.bottom;
         ocorner = 0;
@@ -8598,7 +8860,7 @@ static void OvConfig(void) {
     if (!ncw) { GdiplusShutdown(otok); ShowSync(); Toast(Tr(L_REC_OV_NOSEL)); return; }
     ow = ocw[0].h;
     if (hw) { ShowWindow(hw, SW_HIDE); MiniSync(); }
-    for (int i = 0; i < ncw; i++) { OvPaint(i); ShowWindow(ocw[i].h, SW_SHOW); }
+    for (int i = 0; i < ncw; i++) { OvPaint(i); ShowWindow(ocw[i].h, SW_SHOW); if (ocw[i].o.cam) SetTimer(ocw[i].h, 1, 100, NULL); }
     ForceFg(ocw[ncw - 1].h); SetFocus(ocw[ncw - 1].h); Toast(Tr(L_REC_OV_HINT));
 }
 static HMONITOR dragMon;
@@ -13470,7 +13732,7 @@ static LRESULT CALLBACK MainProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         return TRUE;
     case WM_QUERYENDSESSION: return TRUE;
     case WM_ENDSESSION: if (w) { for (int i = 0; i < g_nhid; i++) if (IsWindow(g_hid[i])) ShowWindow(g_hid[i], SW_SHOW); } return 0;
-    case WM_DESTROY: GuardStop(); CalClose(); if (RecNs::hw) DestroyWindow(RecNs::hw); VolNs::Stop(); DupNs::Stop(); PhoneNs::Stop(); CamRecNs::Stop(); PostQuitMessage(0); return 0;     // запись корректно дописывается
+    case WM_DESTROY: GuardStop(); CalClose(); if (RecNs::hw) DestroyWindow(RecNs::hw); VolNs::Stop(); DupNs::Stop(); PhoneNs::Stop(); CamRecNs::Stop(); CamSrcNs::Stop(); PostQuitMessage(0); return 0;     // запись корректно дописывается
     }
     if (m == g_msgTaskbar && m) { TrayAdd(); return 0; }
     return DefWindowProcW(h, m, w, l);
