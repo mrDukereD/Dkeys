@@ -65,6 +65,13 @@ class GlPipeline(
     }
     private var logged = false
 
+    /**
+     * Frame skipping for a camera faster than the stream (high-speed 120 -> 60): a frame closer than this to the last
+     * drawn one is consumed but not drawn. 0 = draw every frame.
+     */
+    @Volatile var minFrameNs = 0L
+    private var lastDrawTs = Long.MIN_VALUE
+
     /** On-phone preview of the front camera: mirrored like a selfie viewfinder (the stream is never mirrored). */
     @Volatile var previewMirror = true
 
@@ -213,6 +220,9 @@ class GlPipeline(
             s.getTransformMatrix(texM)
             var ts = s.timestamp
             if (realtimeClock) ts -= SystemClock.elapsedRealtimeNanos() - System.nanoTime()
+            val skip = minFrameNs
+            if (skip > 0 && lastDrawTs != Long.MIN_VALUE && ts - lastDrawTs in 0 until skip) return
+            lastDrawTs = ts
             render(canvasW, canvasH, streamRotation, true, false)
             EGLExt.eglPresentationTimeANDROID(dpy, encSurf, ts)
             EGL14.eglSwapBuffers(dpy, encSurf)

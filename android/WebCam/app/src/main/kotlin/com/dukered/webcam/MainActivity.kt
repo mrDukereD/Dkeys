@@ -33,6 +33,7 @@ import android.widget.Button
 import android.widget.CheckBox
 import android.widget.LinearLayout
 import android.widget.ScrollView
+import android.widget.SeekBar
 import android.widget.Spinner
 import android.widget.TextView
 
@@ -45,7 +46,20 @@ import android.widget.TextView
 class MainActivity : Activity() {
 
     /** A source: a camera, or the screen ([StreamService.SOURCE_SCREEN]). */
-    private class Cam(val id: String, val label: String, val sizes: List<Size>, val fps: Int, val sensorOrientation: Int = 0, val front: Boolean = false) {
+    /** A stream mode of a source: size and frame rate. */
+    private class Mode(val size: Size, val fps: Int)
+
+    private companion object {
+        /** The frame rate of the high-speed mode (the camera runs at a multiple of it, every n-th frame is sent). */
+        const val FAST_FPS = 60
+    }
+
+    /**
+     * A source and its modes. A camera with a high-speed mode (P30 Pro: 120 fps at 1080p/720p) gets a 60 fps mode for
+     * that size first (less delay, darker picture: exposure is at most 1/120 s) and its normal mode after it.
+     */
+    private class Cam(val id: String, val label: String, val modes: List<Mode>, val sensorOrientation: Int = 0, val front: Boolean = false,
+                      val canFocus: Boolean = false, val canExpose: Boolean = false) {
         override fun toString() = label
         val isScreen get() = id == StreamService.SOURCE_SCREEN
     }
@@ -60,6 +74,12 @@ class MainActivity : Activity() {
     private lateinit var startBtn: Button
     private lateinit var wifiBox: CheckBox
     private lateinit var lightBox: CheckBox
+    private lateinit var afBox: CheckBox
+    private lateinit var aeBox: CheckBox
+    private lateinit var focusBar: SeekBar
+    private lateinit var expBar: SeekBar
+    private lateinit var focusLabel: TextView
+    private lateinit var expLabel: TextView
     private lateinit var hint: TextView
     private var origBackground: android.graphics.drawable.Drawable? = null
     private lateinit var wifiInfo: TextView
@@ -72,7 +92,7 @@ class MainActivity : Activity() {
     private var previewOwner: StreamService? = null
     private var resumed = false
     private var pendingAuto: Intent? = null
-    private var pendingScreen: Size? = null
+    private var pendingScreen: Mode? = null
     private var redirected = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -132,6 +152,24 @@ class MainActivity : Activity() {
             setOnCheckedChangeListener { _, on -> prefs.edit().putBoolean("light", on).apply(); StreamService.instance?.setLight(on); syncLight() }
         }
         lightBox.translationX = 40f
+        // Focus and exposure: "Авто" or a fixed value from the slider (the slider is live only in the fixed mode).
+        fun applyManual() {
+            prefs.edit().putBoolean("afAuto", afBox.isChecked).putInt("focus", focusBar.progress)
+                .putBoolean("aeAuto", aeBox.isChecked).putInt("exp", expBar.progress).apply()
+            StreamService.instance?.setManual(afBox.isChecked, focusBar.progress, aeBox.isChecked, expBar.progress)
+            syncManual()
+        }
+        val seek = object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(s: SeekBar?, p: Int, user: Boolean) { if (user) applyManual() }
+            override fun onStartTrackingTouch(s: SeekBar?) {}
+            override fun onStopTrackingTouch(s: SeekBar?) {}
+        }
+        focusLabel = TextView(this).apply { text = "Фокус" }
+        expLabel = TextView(this).apply { text = "Экспозиция" }
+        afBox = CheckBox(this).apply { text = "Авто"; isChecked = prefs.getBoolean("afAuto", true); setOnCheckedChangeListener { _, _ -> applyManual() } }
+        aeBox = CheckBox(this).apply { text = "Авто"; isChecked = prefs.getBoolean("aeAuto", true); setOnCheckedChangeListener { _, _ -> applyManual() } }
+        focusBar = SeekBar(this).apply { max = 100; progress = prefs.getInt("focus", 50); setOnSeekBarChangeListener(seek) }
+        expBar = SeekBar(this).apply { max = 100; progress = prefs.getInt("exp", 50); setOnSeekBarChangeListener(seek) }
         // Phone capabilities: debugging only, hence a small "i".
         val capsBtn = Button(this).apply {
             text = "i"; textSize = 16f; isAllCaps = false
@@ -180,6 +218,14 @@ class MainActivity : Activity() {
                     addView(capsBtn, LinearLayout.LayoutParams((40 * d).toInt(), (40 * d).toInt()))
                 }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
             })
+            val d0 = resources.displayMetrics.density
+            for ((lab, box, bar) in listOf<Triple<TextView, CheckBox, SeekBar>>(Triple(focusLabel, afBox, focusBar), Triple(expLabel, aeBox, expBar)))
+                addView(LinearLayout(this@MainActivity).apply {
+                    gravity = Gravity.CENTER_VERTICAL
+                    addView(lab, LinearLayout.LayoutParams((92 * d0).toInt(), WRAP_CONTENT))
+                    addView(box)
+                    addView(bar, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+                })
             addView(LinearLayout(this@MainActivity).apply {
                 gravity = Gravity.CENTER_VERTICAL
                 addView(Button(this@MainActivity).apply {
@@ -264,12 +310,22 @@ class MainActivity : Activity() {
             val ranges = ch.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES).orEmpty()
             val fps = ranges.filter { it.lower == it.upper && it.upper <= 60 }.maxOfOrNull { it.upper }
                 ?: ranges.maxOfOrNull { it.upper } ?: 30
-            Cam(id, "$id · $facing, $kind", sizes, fps, ch.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 0,
-                ch.get(CameraCharacteristics.LENS_FACING) == CameraMetadata.LENS_FACING_FRONT)
-        }.filter { it.sizes.isNotEmpty() } +
+            val modes = sizes.flatMap { sz ->
+                val fast = FAST_FPS.takeIf {
+                    fps < it && CameraStreamer.highSpeedFps(ch, sz.width, sz.height, it) > 0 &&
+                        (v?.areSizeAndRateSupported(sz.width, sz.height, it.toDouble()) ?: true)
+                }
+                listOfNotNull(fast?.let { Mode(sz, it) }, Mode(sz, fps))
+            }
+            val caps = ch.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES)
+            Cam(id, "$id · $facing, $kind", modes, ch.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 0,
+                ch.get(CameraCharacteristics.LENS_FACING) == CameraMetadata.LENS_FACING_FRONT,
+                (ch.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f) > 0f,
+                caps != null && CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR in caps)
+        }.filter { it.modes.isNotEmpty() } +
             // Screen: always a 16:9 canvas, the phone screen is fitted into it (black bars), any rotation.
             Cam(StreamService.SOURCE_SCREEN, "Экран телефона",
-                listOf(Size(1280, 720), Size(1920, 1080)).filter { v?.isSizeSupported(it.width, it.height) ?: true }, 60)
+                listOf(Size(1280, 720), Size(1920, 1080)).filter { v?.isSizeSupported(it.width, it.height) ?: true }.map { Mode(it, 60) })
     }
 
     private fun selectSaved() {
@@ -280,10 +336,17 @@ class MainActivity : Activity() {
 
     private fun fillSizes() {
         val cam = camSpin.selectedItem as? Cam ?: return
-        sizeSpin.adapter = TintAdapter(cam.sizes.map { "${it.width}×${it.height} · ${cam.fps} fps" })
-        val savedW = if (prefs.getString("camera", null) == cam.id) prefs.getInt("width", 1920) else 1920
-        val def = cam.sizes.indexOfFirst { it.width == savedW }.takeIf { it >= 0 } ?: cam.sizes.indexOfFirst { it.width == 1920 }
-        if (def >= 0) sizeSpin.setSelection(def)
+        sizeSpin.adapter = TintAdapter(cam.modes.map { "${it.size.width}×${it.size.height} · ${it.fps} fps" })
+        val same = prefs.getString("camera", null) == cam.id
+        val savedW = if (same) prefs.getInt("width", 1920) else 1920
+        val def = findMode(cam, savedW, if (same) prefs.getInt("fps", 0) else 0)
+        if (def != null) sizeSpin.setSelection(cam.modes.indexOf(def))
+    }
+
+    /** The mode of [cam] with width [w] (height [h] if given) and frame rate [fps]; 0 or no such rate - the fastest one. */
+    private fun findMode(cam: Cam, w: Int, fps: Int, h: Int = 0): Mode? {
+        val same = cam.modes.filter { it.size.width == w && (h == 0 || it.size.height == h) }
+        return same.firstOrNull { it.fps == fps } ?: same.maxByOrNull { it.fps }
     }
 
     // ---- start / stop ----
@@ -291,8 +354,8 @@ class MainActivity : Activity() {
     private fun toggle() {
         if (StreamService.instance != null) { StreamService.stop(this); return }
         val cam = camSpin.selectedItem as? Cam ?: return
-        val size = cam.sizes.getOrNull(sizeSpin.selectedItemPosition) ?: return
-        startStream(cam, size)
+        val mode = cam.modes.getOrNull(sizeSpin.selectedItemPosition) ?: return
+        startStream(cam, mode)
     }
 
     private fun handleAuto(i: Intent?) {
@@ -302,48 +365,52 @@ class MainActivity : Activity() {
         val cam = cams.firstOrNull { it.id == (i.getStringExtra("camera") ?: prefs.getString("camera", "0")) } ?: cams.firstOrNull() ?: return
         val w = i.getIntExtra("width", prefs.getInt("width", 1920))
         val h = i.getIntExtra("height", prefs.getInt("height", 1080))
-        val size = cam.sizes.firstOrNull { it.width == w && it.height == h } ?: cam.sizes.firstOrNull { it.width == 1920 } ?: cam.sizes.last()
+        val fps = i.getIntExtra("fps", if (prefs.getString("camera", null) == cam.id) prefs.getInt("fps", 0) else 0)
+        val mode = findMode(cam, w, fps, h) ?: findMode(cam, 1920, fps) ?: cam.modes.last()
         pendingAuto = null
         val vertical = i.getBooleanExtra("vertical", false)
         // Restarting a running stream: let the service finish stopping first, or its onDestroy kills the new stream.
         val wasRunning = StreamService.instance != null
         if (wasRunning) StreamService.stop(this)
-        status.postDelayed({ startStream(cam, size, vertical) }, if (wasRunning) 700L else 0L)
+        status.postDelayed({ startStream(cam, mode, vertical) }, if (wasRunning) 700L else 0L)
     }
 
-    private fun startStream(cam: Cam, size: Size, vertical: Boolean = false) {
+    private fun startStream(cam: Cam, mode: Mode, vertical: Boolean = false) {
+        val size = mode.size
         // Show the started source and mode in the lists (autostart may pick other ones than selected).
         camSpin.setSelection(cams.indexOf(cam))
-        prefs.edit().putString("camera", cam.id).putInt("width", size.width).putInt("height", size.height).apply()
+        prefs.edit().putString("camera", cam.id).putInt("width", size.width).putInt("height", size.height).putInt("fps", mode.fps).apply()
         fillSizes()
         updateUi()
         if (cam.isScreen) {
             // The consent dialog has to be shown for every start of the screen capture.
-            pendingScreen = size
+            pendingScreen = mode
             startActivityForResult(getSystemService(MediaProjectionManager::class.java).createScreenCaptureIntent(), 3)
             return
         }
         if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
             pendingAuto = Intent().putExtra("vertical", vertical).putExtra("camera", cam.id).putExtra("width", size.width).putExtra("height", size.height)
+                .putExtra("fps", mode.fps)
             requestPermissions(arrayOf(Manifest.permission.CAMERA), 1)
             return
         }
-        android.util.Log.i("WebCam", "start camera=${cam.id} ${size.width}x${size.height}")
-        StreamService.start(this, StreamService.Params(cam.id, size.width, size.height, cam.fps,
-            StreamService.defaultBitrate(size.width, size.height, cam.fps), vertical))
+        android.util.Log.i("WebCam", "start camera=${cam.id} ${size.width}x${size.height} ${mode.fps} fps")
+        StreamService.start(this, StreamService.Params(cam.id, size.width, size.height, mode.fps,
+            StreamService.defaultBitrate(size.width, size.height, mode.fps), vertical))
         status.text = "Запуск…"
     }
 
     @Deprecated("framework Activity API")
     override fun onActivityResult(code: Int, result: Int, data: Intent?) {
         if (code != 3) return
-        val size = pendingScreen ?: return
+        val mode = pendingScreen ?: return
+        val size = mode.size
         pendingScreen = null
         val cam = cams.first { it.isScreen }
         if (result != RESULT_OK || data == null) { status.text = "Захват экрана не разрешён"; return }
         android.util.Log.i("WebCam", "start screen ${size.width}x${size.height}")
-        StreamService.start(this, StreamService.Params(cam.id, size.width, size.height, cam.fps,
-            StreamService.defaultBitrate(size.width, size.height, cam.fps)), result, data)
+        StreamService.start(this, StreamService.Params(cam.id, size.width, size.height, mode.fps,
+            StreamService.defaultBitrate(size.width, size.height, mode.fps)), result, data)
         status.text = "Запуск…"
     }
 
@@ -368,12 +435,23 @@ class MainActivity : Activity() {
         if (white != whiteMode) {
             whiteMode = white
             val c = textColors()
-            for (t in listOf<TextView>(status, previewBox, mirrorBox, wifiBox, lightBox, wifiInfo, hint)) t.setTextColor(c)
+            for (t in listOf<TextView>(status, previewBox, mirrorBox, wifiBox, lightBox, wifiInfo, hint, focusLabel, expLabel, afBox, aeBox)) t.setTextColor(c)
             for (sp in listOf(camSpin, sizeSpin)) (sp.selectedView as? TextView)?.setTextColor(c.defaultColor)
             val box = if (white) android.content.res.ColorStateList(
                 arrayOf(intArrayOf(-android.R.attr.state_enabled), intArrayOf()), intArrayOf(0x66263238, 0xFF263238.toInt())) else null
-            for (cb in listOf(previewBox, mirrorBox, wifiBox, lightBox)) cb.buttonTintList = box
+            for (cb in listOf(previewBox, mirrorBox, wifiBox, lightBox, afBox, aeBox)) cb.buttonTintList = box
         }
+    }
+
+    /** Focus/exposure rows: a slider is live only in the fixed mode; no manual control on this camera - the row is dimmed. */
+    private fun syncManual() {
+        val cam = camSpin.selectedItem as? Cam
+        val f = cam?.canFocus == true; val e = cam?.canExpose == true
+        afBox.isEnabled = f; focusBar.isEnabled = f && !afBox.isChecked
+        aeBox.isEnabled = e; expBar.isEnabled = e && !aeBox.isChecked
+        for (v in listOf<View>(focusLabel, afBox, focusBar)) v.alpha = if (f) 1f else 0.4f
+        for (v in listOf<View>(expLabel, aeBox, expBar)) v.alpha = if (e) 1f else 0.4f
+        focusBar.alpha = if (f && !afBox.isChecked) 1f else 0.5f; expBar.alpha = if (e && !aeBox.isChecked) 1f else 0.5f
     }
 
     private var whiteMode = false
@@ -406,6 +484,7 @@ class MainActivity : Activity() {
             val ip = WifiConfig.addresses().firstOrNull()
             (if (ip == null) "Нет адреса Wi-Fi" else "$ip:${Protocol.PORT}") + "\nPIN ${WifiConfig.pin(this)}" + if (on) "" else " (при старте)"
         }
+        syncManual()
         val screen = (camSpin.selectedItem as? Cam)?.isScreen == true
         previewBox.isEnabled = !screen
         texture.visibility = if (screen) View.GONE else View.VISIBLE

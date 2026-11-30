@@ -219,7 +219,7 @@ static TmState g_tmState[5]; static int g_tmCurrent, g_tmMenuSlot;
 struct CamRec { wchar_t name[64]; int on, interval, limitMB, quality, minFree, hFrom, hTo, motion, dark, stamp, rot; wchar_t dir[MAX_PATH]; };      // регистратор камеры: секция [Cam:имя]; rot - поворот картинки (0..3 по 90° по часовой), общий с окном вебкамеры (ключ Rotate)
 static CamRec g_cr[16]; static int g_ncr;
 static void CamRecSync(void); static void CamRecToggle(const wchar_t *n); static void CamRecDlg(const wchar_t *n); static BOOL CamRecOn(const wchar_t *n);
-static wchar_t g_cfgCamDev[80]; static int g_cfgCamW, g_cfgCamH, g_cfgWin[4];   // [Camera] в ini: камера, разрешение, x,y,ширина,высота окна
+static wchar_t g_cfgCamDev[80]; static int g_cfgCamW, g_cfgCamH, g_cfgCamFps, g_cfgWin[4];   // [Camera] в ini: камера, разрешение, x,y,ширина,высота окна
 static DWORD g_ignoreSeq, g_ownSeq;
 struct CalSrc { wchar_t id[24]; COLORREF col; BOOL show, sync, prov; };             // источник календаря: id (local | имя | имя:профиль), цвет плашек, показывать, синхронизируется ли (подключён - тогда удаление надгробие, пока не отправлено), prov - есть скрипт в папке calendars
 static int g_calSyncMin = 15;                                                       // [Calendar] SyncMinutes: период синхронизации, минут (0 - только вручную)
@@ -1414,7 +1414,7 @@ PowerShell=powershell.exe
 
 [Camera]
 ; Веб-камера (действие webcam)
-; Device: имя камеры | Resolution: ШxВ | Window: положение и размер окна x,y,ширина,высота
+; Device: имя камеры | Resolution: ШxВ или ШxВ@частота кадров | Window: положение и размер окна x,y,ширина,высота
 ;Device=Integrated Camera
 ;Resolution=1920x1080
 ;Window=100,100,800,450
@@ -2028,7 +2028,7 @@ static void CfgDefaults(void) {
     }
     g_tmCurrent = g_tmMenuSlot = 0;
     g_mHover = 300; g_mPos[0] = g_mPos[1] = -99999;
-    g_cfgCamDev[0] = 0; g_cfgCamW = g_cfgCamH = 0; memset(g_cfgWin, 0, sizeof g_cfgWin);
+    g_cfgCamDev[0] = 0; g_cfgCamW = g_cfgCamH = g_cfgCamFps = 0; memset(g_cfgWin, 0, sizeof g_cfgWin);
     g_calView = g_calWs = g_calWkn = 0; g_calWk[0] = 8; g_calWk[1] = 20; g_calPanel = 1; g_calDemo = g_calHid = FALSE; g_calAlarm = 10; g_calDefSrc[0] = 0; memset(g_calOn, 0, sizeof g_calOn); memset(g_calWin, 0, sizeof g_calWin);
     g_calRem = g_calSound = TRUE; g_calPopSec = 0; g_calAdTod = 9 * 3600;
     memset(g_calSrc, 0, sizeof g_calSrc); g_ncalSrc = 1; lstrcpyW(g_calSrc[0].id, L"local"); g_calSrc[0].col = RGB(66, 133, 244); g_calSrc[0].show = TRUE;
@@ -2210,7 +2210,9 @@ static void CfgCb(const wchar_t *s, const wchar_t *k, const wchar_t *v) {
         if (!lstrcmpiW(k, L"Device")) lstrcpynW(g_cfgCamDev, v, 80);
         else if (!lstrcmpiW(k, L"Resolution")) {
             g_cfgCamW = ToInt(v); const wchar_t *x = v; while (*x && *x != L'x' && *x != L'X') x++;
-            g_cfgCamH = *x ? ToInt(x + 1) : 0;
+            g_cfgCamH = *x ? ToInt(x + 1) : 0; g_cfgCamFps = 0;
+            while (*x && *x != L'@') x++;
+            if (*x) g_cfgCamFps = ToInt(x + 1);
         } else if (!lstrcmpiW(k, L"Window")) {
             const wchar_t *q = v;
             for (int i = 0; i < 4; i++) { g_cfgWin[i] = ToInt(q); while (*q && *q != L',') q++; if (*q) q++; }
@@ -5253,19 +5255,24 @@ static void CamLoadRes(void) {
         if (mt->formattype == FORMAT_VideoInfo && mt->cbFormat >= sizeof(VIDEOINFOHEADER)) {
             VIDEOINFOHEADER *vi = (VIDEOINFOHEADER *)mt->pbFormat;
             int w = vi->bmiHeader.biWidth, h = vi->bmiHeader.biHeight; if (h < 0) h = -h;
-            LONGLONG iv = ((VIDEO_STREAM_CONFIG_CAPS *)caps)->MinFrameInterval;
+            LONGLONG iv = ((VIDEO_STREAM_CONFIG_CAPS *)caps)->MinFrameInterval, ivMax = ((VIDEO_STREAM_CONFIG_CAPS *)caps)->MaxFrameInterval;
             if (iv <= 0) iv = vi->AvgTimePerFrame;
             if (iv <= 0) iv = 1000000000;
-            int k = 0; while (k < g_nres && !(g_res[k].w == w && g_res[k].h == h)) k++;
-            if (k < g_nres) { if (iv < g_res[k].iv) { g_res[k].idx = i; g_res[k].iv = iv; } }
-            else if (g_nres < 64 && w > 0 && h > 0) { CamRes r = {w, h, i, iv}; g_res[g_nres++] = r; }
+            if (ivMax < iv) ivMax = iv;
+            LONGLONG cand[3] = {iv, 166667, 333333};                          // режим камеры и, если диапазон позволяет, 60 и 30 fps
+            for (int q = 0; q < 3; q++) {
+                LONGLONG v = cand[q]; if (q && (v < iv || v > ivMax)) continue;
+                int f = (int)((10000000 + v / 2) / v), k = 0;
+                while (k < g_nres && !(g_res[k].w == w && g_res[k].h == h && (int)((10000000 + g_res[k].iv / 2) / g_res[k].iv) == f)) k++;
+                if (k == g_nres && g_nres < 64 && w > 0 && h > 0) { CamRes r = {w, h, i, v}; g_res[g_nres++] = r; }
+            }
         }
         FreeMT(mt);
     }
     c->Release();
     for (int i = 1; i < g_nres; i++) {            // вставками, по убыванию числа пикселей
         CamRes t = g_res[i]; int j = i - 1;
-        while (j >= 0 && (LONGLONG)g_res[j].w * g_res[j].h < (LONGLONG)t.w * t.h) { g_res[j + 1] = g_res[j]; j--; }
+        while (j >= 0 && ((LONGLONG)g_res[j].w * g_res[j].h < (LONGLONG)t.w * t.h || ((LONGLONG)g_res[j].w * g_res[j].h == (LONGLONG)t.w * t.h && g_res[j].iv > t.iv))) { g_res[j + 1] = g_res[j]; j--; }
         g_res[j + 1] = t;
     }
 }
@@ -5290,7 +5297,7 @@ static POINT g_camPan, g_camPan0;         // начало сдвига: курс
 
 static void CamLayout(void) {            // картинка по центру окна с сохранением пропорций, по бокам чёрное
     if (!g_vwin || g_vidW <= 0 || g_vidH <= 0) return;
-    RECT c; GetClientRect(g_hwndCam, &c);
+    RECT c; GetClientRect(g_hwndCam, &c); 
     int vw = CamVW(), vh = CamVH(), w = c.right, h = c.bottom;
     if (MulDiv(w, vh, vw) > h) w = MulDiv(h, vw, vh); else h = MulDiv(w, vh, vw);
     g_camPic.left = (c.right - w) / 2; g_camPic.top = (c.bottom - h) / 2; g_camPic.right = g_camPic.left + w; g_camPic.bottom = g_camPic.top + h;
@@ -5416,7 +5423,12 @@ static BOOL CamStart(int dev, int ri) {
         CamLoadRes();
         if (ri < 0) {                           // -1: разрешение из ini, иначе самое большое
             ri = 0;
-            for (int k = 0; k < g_nres; k++) if (g_res[k].w == g_cfgCamW && g_res[k].h == g_cfgCamH) ri = k;
+            int fk = -1;
+            for (int k = 0; k < g_nres; k++) if (g_res[k].w == g_cfgCamW && g_res[k].h == g_cfgCamH) {
+                if (fk < 0) fk = k;                                                       // первый - с наибольшей частотой
+                if (g_cfgCamFps > 0 && (int)((10000000 + g_res[k].iv / 2) / g_res[k].iv) == g_cfgCamFps) { fk = k; break; }
+            }
+            if (fk >= 0) ri = fk;
         }
         if (ri >= g_nres) ri = 0;
         if (g_nres) CamSetFmt(ri);
@@ -5516,7 +5528,8 @@ static void CamSave(void) {                  // запомнить в ini кам
     if (g_curDev < g_ncam) { lstrcpynW(g_cfgCamDev, g_camName[g_curDev], 80); IniSet(L"Camera", L"Device", g_cfgCamDev); }
     if (g_nres > 0) {
         g_cfgCamW = g_res[g_curRes].w; g_cfgCamH = g_res[g_curRes].h;
-        wsprintfW(v, L"%dx%d", g_cfgCamW, g_cfgCamH); IniSet(L"Camera", L"Resolution", v);
+        g_cfgCamFps = (int)((10000000 + g_res[g_curRes].iv / 2) / g_res[g_curRes].iv);
+        wsprintfW(v, L"%dx%d@%d", g_cfgCamW, g_cfgCamH, g_cfgCamFps); IniSet(L"Camera", L"Resolution", v);
     }
 }
 static LRESULT CALLBACK CamProc(HWND h, UINT m, WPARAM w, LPARAM l) {

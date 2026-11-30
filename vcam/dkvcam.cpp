@@ -325,14 +325,14 @@ struct MediaStream : IMFMediaStream2
     IMFMediaSource *source;      // сильная ссылка до Shutdown
     MF_STREAM_STATE state;
     GUID format;
-    int w, h;
+    int w, h, fps;
     // поток подачи кадров
     HANDLE hThread, hStop, hTok;
     IUnknown *tok[kMaxTok]; int tokN;
     Gen gen;
 
     MediaStream() : ref(1), queue(NULL), attrs(NULL), desc(NULL), source(NULL), state(MF_STREAM_STATE_STOPPED),
-                    w(1920), h(1080), hThread(NULL), hStop(NULL), hTok(NULL), tokN(0)
+                    w(1920), h(1080), fps(30), hThread(NULL), hStop(NULL), hTok(NULL), tokN(0)
     {
         InitializeCriticalSection(&cs);
         InterlockedIncrement(&g_locks);
@@ -431,9 +431,9 @@ HRESULT MediaStream::Init(IMFMediaSource *src, DWORD id)
 
     // Режимы: NV12 1920x1080@30 (первый - по умолчанию) , 1280x720@30 и 3840x2160@30, затем вертикальные 1080x1920, 720x1280 и 2160x3840 (для программ с портретом).
     // Конвертер YUY2 в Frame Server (DirectShow-мост) портит кадры с шириной не кратной 64 (1080, 720): NV12 чистый, YUY2 - с перекосом.
-    static const int kSz[6][2] = { {1920, 1080}, {1280, 720}, {3840, 2160}, {1080, 1920}, {720, 1280}, {2160, 3840} };
-    IMFMediaType *types[6] = {};
-    for (int i = 0; i < 6; i++)
+    static const int kSz[10][3] = { {1920, 1080, 30}, {1280, 720, 30}, {3840, 2160, 30}, {1080, 1920, 30}, {720, 1280, 30}, {2160, 3840, 30}, {1920, 1080, 60}, {1280, 720, 60}, {1080, 1920, 60}, {720, 1280, 60} };
+    IMFMediaType *types[10] = {};
+    for (int i = 0; i < 10; i++)
     {
         IMFMediaType *t;
         hr = MFCreateMediaType(&t);
@@ -441,16 +441,16 @@ HRESULT MediaStream::Init(IMFMediaSource *src, DWORD id)
         t->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
         t->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_NV12);
         MFSetAttributeSize(t, MF_MT_FRAME_SIZE, kSz[i][0], kSz[i][1]);
-        MFSetAttributeRatio(t, MF_MT_FRAME_RATE, 30, 1);
+        MFSetAttributeRatio(t, MF_MT_FRAME_RATE, kSz[i][2], 1);
         MFSetAttributeRatio(t, MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
         t->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
         t->SetUINT32(MF_MT_ALL_SAMPLES_INDEPENDENT, TRUE);
         t->SetUINT32(MF_MT_DEFAULT_STRIDE, kSz[i][0]);
         t->SetUINT32(MF_MT_SAMPLE_SIZE, kSz[i][0] * kSz[i][1] * 3 / 2);
-        t->SetUINT32(MF_MT_AVG_BITRATE, (UINT32)((UINT64)kSz[i][0] * kSz[i][1] * 3 / 2 * 8 * 30));
+        t->SetUINT32(MF_MT_AVG_BITRATE, (UINT32)((UINT64)kSz[i][0] * kSz[i][1] * 3 / 2 * 8 * kSz[i][2]));
         types[i] = t;
     }
-    hr = MFCreateStreamDescriptor(id, 6, types, &desc);
+    hr = MFCreateStreamDescriptor(id, 10, types, &desc);
     if (SUCCEEDED(hr))
     {
         desc->SetGUID(MF_DEVICESTREAM_STREAM_CATEGORY, DK_PINNAME_VIDEO_CAPTURE);
@@ -459,7 +459,7 @@ HRESULT MediaStream::Init(IMFMediaSource *src, DWORD id)
         hr = desc->GetMediaTypeHandler(&mh);
         if (SUCCEEDED(hr)) { hr = mh->SetCurrentMediaType(types[0]); mh->Release(); }
     }
-    for (int i = 0; i < 6; i++) if (types[i]) types[i]->Release();
+    for (int i = 0; i < 10; i++) if (types[i]) types[i]->Release();
     return hr;
 }
 
@@ -473,14 +473,14 @@ HRESULT MediaStream::Start(IMFMediaType *type)
         type = cur;
     }
     HRESULT hr = S_OK;
-    UINT32 tw = 1920, th = 1080;
-    if (type) { MFGetAttributeSize(type, MF_MT_FRAME_SIZE, &tw, &th); type->GetGUID(MF_MT_SUBTYPE, &format); }
+    UINT32 tw = 1920, th = 1080, fn = 30, fd = 1;
+    if (type) { MFGetAttributeSize(type, MF_MT_FRAME_SIZE, &tw, &th); MFGetAttributeRatio(type, MF_MT_FRAME_RATE, &fn, &fd); type->GetGUID(MF_MT_SUBTYPE, &format); }
     if (cur) cur->Release();
     if (tw < 64 || th < 64 || tw > 4096 || th > 4096 || (tw & 1) || (th & 1)) return MF_E_INVALIDMEDIATYPE;
     if (!queue) return MF_E_SHUTDOWN;
 
     StopThread();
-    w = tw; h = th;
+    w = tw; h = th; fps = (fd && fn / fd >= 5 && fn / fd <= 120) ? (int)(fn / fd) : 30;
     if (!GenInit(&gen, w, h)) return E_OUTOFMEMORY;
     Log(L"MediaStream::Start %dx%d", w, h);
     hStop = CreateEventW(NULL, TRUE, FALSE, NULL);
@@ -536,10 +536,10 @@ void MediaStream::Shutdown()
     if (a) a->Release();
 }
 
-// Поток подачи: на каждый запрос RequestSample выдаёт ровно один кадр, не чаще 30 раз в секунду.
+// Поток подачи: на каждый запрос RequestSample выдаёт ровно один кадр, не чаще fps раз в секунду (30 или 60).
 void MediaStream::Run()
 {
-    const LONGLONG dur = 333333;                 // 30 fps в 100 нс
+    const LONGLONG dur = 10000000 / fps;         // период кадра в 100 нс (30 или 60 fps по выбранному типу)
     HANDLE tm = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
     if (!tm) tm = CreateWaitableTimerW(NULL, FALSE, NULL);
     LONGLONG next = MFGetSystemTime();
@@ -801,7 +801,7 @@ HRESULT MediaSource::Init(IMFAttributes *from)
     {
         IMFSensorProfile *pr = NULL;
         if (SUCCEEDED(MFCreateSensorProfile(DK_KSCAMERAPROFILE_Legacy, 0, NULL, &pr)))
-        { pr->AddProfileFilter(0, L"((RES==;FRT<=30,1;SUT==))"); col->AddProfile(pr); pr->Release(); }
+        { pr->AddProfileFilter(0, L"((RES==;FRT<=60,1;SUT==))"); col->AddProfile(pr); pr->Release(); }
         attrs->SetUnknown(MF_DEVICEMFT_SENSORPROFILE_COLLECTION, col);
         col->Release();
     }

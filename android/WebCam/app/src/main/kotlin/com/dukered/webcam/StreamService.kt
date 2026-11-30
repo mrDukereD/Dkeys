@@ -255,7 +255,10 @@ class StreamService : Service() {
             throw e
         }
         st.setPreviewMirror(previewMirror)
-        st.setLight(getSharedPreferences("settings", MODE_PRIVATE).getBoolean("light", false))
+        getSharedPreferences("settings", MODE_PRIVATE).let { p ->
+            st.setLight(p.getBoolean("light", false))
+            st.setManual(p.getBoolean("afAuto", true), p.getInt("focus", 50), p.getBoolean("aeAuto", true), p.getInt("exp", 50))
+        }
         previewSurface?.let { st.setPreview(it) }
         paused = false
     }
@@ -311,6 +314,9 @@ class StreamService : Service() {
     fun setPreviewMirror(on: Boolean) { previewMirror = on; streamer?.setPreviewMirror(on) }
 
     fun setLight(on: Boolean) { streamer?.setLight(on) }
+
+    /** Focus and exposure from the saved settings (or [afAuto] etc. right from the sliders). */
+    fun setManual(afAuto: Boolean, focus: Int, aeAuto: Boolean, exposure: Int) { streamer?.setManual(afAuto, focus, aeAuto, exposure) }
 
     fun setPreview(s: Surface?) {
         previewSurface = s
