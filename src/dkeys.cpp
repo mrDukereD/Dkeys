@@ -7868,6 +7868,7 @@ static void CamParse(const char *s, const char *e, OvCam *c) {
     if (JStr(s, e, "resolution", t, 16)) { const wchar_t *x = t; int a = 0, bb = 0; while (*x >= L'0' && *x <= L'9') a = a * 10 + *x++ - L'0'; if (*x == L'x' || *x == L'X' || *x == 0xD7) { x++; while (*x >= L'0' && *x <= L'9') bb = bb * 10 + *x++ - L'0'; if (a > 0 && bb > 0) { c->resW = a; c->resH = bb; } } }
 }
 static void CamInvalidate(const wchar_t *stem);
+static int ovLoadSc;                                                 // не 0: масштаб для выбора разрешения камеры в OvLoad (поток записи)
 static BOOL OvLoad(OvPre *p, OvCfg *c, Ov *o) {
     memset(o, 0, sizeof *o); o->pr = p; o->c = c;
     HANDLE f = CreateFileW(p->json, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
@@ -7880,7 +7881,8 @@ static BOOL OvLoad(OvPre *p, OvCfg *c, Ov *o) {
         OvCam *cm = (OvCam *)Alloc(sizeof(OvCam)); if (!cm) { Free(s); return FALSE; }
         CamParse(s, e, cm); Free(s);
         o->cam = cm; o->cw = cm->w; o->ch = cm->h; CamInvalidate(p->stem);
-        if (g_rOvOn) cm->src = CamSrcNs::Acq(cm->dev, (int)(cm->w * c->sc / 100.f + 0.5f), (int)(cm->h * c->sc / 100.f + 0.5f), cm->resW, cm->resH);     // камера открывается, пока пресет виден; Record=0 - заглушка
+        int ls = ovLoadSc > 0 ? ovLoadSc : c->sc;                    // запись со сценами: наибольший масштаб пресета по всем сценам
+        if (g_rOvOn) cm->src = CamSrcNs::Acq(cm->dev, (int)(cm->w * ls / 100.f + 0.5f), (int)(cm->h * ls / 100.f + 0.5f), cm->resW, cm->resH);     // камера открывается, пока пресет виден; Record=0 - заглушка
         return TRUE;
     }
     if ((q = JFind(s, e, "overlay_width"))) o->cw = JInt(q, e);
@@ -8669,27 +8671,40 @@ static BOOL MkGp(void *bits, int w, int h, PixelFormat fmt, GpBitmap **bmp, GpGr
     if (!*g) return FALSE;
     GdipSetInterpolationMode(*g, InterpolationModeHighQualityBicubic); return TRUE;
 }
-struct OvOut { IMFSinkWriter *wr; HDC dc; HBITMAP hb; void *bits; GpBitmap *bmp; GpGraphics *g; int w, h, dx, dy; DWORD bytes; };
+struct OvOut { IMFSinkWriter *wr; HDC dc; HBITMAP hb; void *bits; GpBitmap *bmp; GpGraphics *g; int w, h, dx, dy; DWORD bytes; BOOL m2; int sc2; };   // m2: пресет в режиме 2 сейчас или хоть в одной сцене; sc2 - наибольший масштаб в режиме 2 (по нему размер файла)
+struct UItem { wchar_t stem[64]; BOOL m2; int scAll, sc2; };       // пресет объединения «текущая раскладка + все сцены»: scAll - наибольший масштаб в любом режиме
+#define RMAX 12                                                      // сколько оверлеев в записи (объединение со сценами): текущие первыми, потом из сцен по номерам; камер не больше 6 (источники CamSrcNs, слоты camBuf)
+namespace ScNs { static int Collect(UItem *u, int cap); }
 
 static DWORD WINAPI Worker(LPVOID) {
     CoInitializeEx(NULL, COINIT_MULTITHREADED);
     ULONG_PTR gtok = 0; GdiplusStartupInput gin; BOOL gp = GdiplusStartup(&gtok, &gin, NULL) == Ok;
     BOOL started = FALSE, mf = SUCCEEDED(MFStartup(MF_VERSION, MFSTARTUP_LITE)), audio = FALSE; HANDLE ath = NULL, pth = NULL;
     int w = cr.right - cr.left, h = cr.bottom - cr.top;
-    Ov ov[NOVL]; OvOut oo[NOVL]; int nov = 0; memset(ov, 0, sizeof ov); memset(oo, 0, sizeof oo);
+    Ov *ov = (Ov *)Alloc(sizeof(Ov) * RMAX); OvOut *oo = (OvOut *)Alloc(sizeof(OvOut) * RMAX); OvPre *wp = (OvPre *)Alloc(sizeof(OvPre) * RMAX); UItem *ui = (UItem *)Alloc(sizeof(UItem) * RMAX); int nov = 0;   // wp: своя копия записей pre[] (ShowSync во время записи перечитывает pre[])
     HDC sdc = GetDC(NULL);
     swr = NULL; aStream = -1; markN = 0;
     if (mf) {
         DWORD si = 0;
         audio = AudSetup(AudioInit());
-        if (gp) for (int i = 0; i < npre && nov < NOVL; i++) { OvCfg *c = OvCfgGet(pre[i].stem, FALSE); if (c && c->mode && OvLoad(&pre[i], c, &ov[nov])) nov++; }
+        if (gp) {                                                    // объединение: текущая раскладка + все сцены; выключенные сейчас тоже грузятся (камеры держат источник открытым)
+            int nu = ScNs::Collect(ui, RMAX), ncam = 0;              // главный поток ждёт событие старта - g_ovc никто больше не меняет
+            for (int i = 0; i < nu && nov < RMAX; i++) {
+                int pi = -1; for (int j = 0; j < npre; j++) if (!lstrcmpiW(pre[j].stem, ui[i].stem)) { pi = j; break; }
+                if (pi < 0 || (pre[pi].cam && ncam >= 6)) continue;
+                OvCfg *c = OvCfgGet(ui[i].stem, TRUE); if (!c) continue;
+                wp[nov] = pre[pi]; ovLoadSc = ui[i].scAll;
+                BOOL ok = OvLoad(&wp[nov], c, &ov[nov]); ovLoadSc = 0;
+                if (ok) { oo[nov].m2 = ui[i].m2; oo[nov].sc2 = ui[i].sc2 > c->sc ? ui[i].sc2 : c->sc; if (wp[nov].cam) ncam++; nov++; }
+            }
+        }
         if (SUCCEEDED(MFCreateSinkWriterFromURL(path, NULL, NULL, &swr)) && AddVid(swr, w, h, &si)) {
             started = TRUE;
             if (audio) AudStreams(16000);                                // звук - дорожки AAC (микрофон и доп. источники); не получилось - пишем без звука
             started = SUCCEEDED(swr->BeginWriting());
         }
-        for (int k = 0; started && g_rOvOn && k < nov; k++) if (ov[k].c->mode & 2) {   // оверлей отдельным файлом на зелёном фоне (хромакей); при выключенном общем выключателе файлов нет
-            OvOut *o = &oo[k]; float s = ov[k].c->sc / 100.f;
+        for (int k = 0; started && g_rOvOn && k < nov; k++) if (oo[k].m2) {   // оверлей отдельным файлом на зелёном фоне (хромакей); при выключенном общем выключателе файлов нет. Файл есть, если пресет в режиме 2 сейчас или в какой-то сцене; размер - по наибольшему масштабу
+            OvOut *o = &oo[k]; float s = o->sc2 / 100.f;
             OvDim(&ov[k], s, &o->w, &o->h, &o->dx, &o->dy); o->w &= ~1; o->h &= ~1; if (o->w < 16) o->w = 16; if (o->h < 16) o->h = 16;
             wchar_t p2[MAX_PATH]; lstrcpynW(p2, path, MAX_PATH); p2[lstrlenW(p2) - 4] = 0; Cat(p2, MAX_PATH, L"_"); Cat(p2, MAX_PATH, ov[k].pr->stem); Cat(p2, MAX_PATH, L".mp4");
             DWORD s2 = 0;
@@ -8727,13 +8742,14 @@ static DWORD WINAPI Worker(LPVOID) {
                 long long ts = ToU(tn - t0.QuadPart - pauseAcc); int hk = pwdNow && g_rPwd ? 1 : 0;
                 GdiFlush();
                 if (fg && g_rOvOn) {
-                    for (int k = 0; k < nov; k++) if (ov[k].c->mode & 1) DrawOv(fg, &ov[k], w * ov[k].c->x / 1000.f, h * ov[k].c->y / 1000.f, ov[k].c->sc / 100.f, hk);
+                    for (int k = 0; k < nov; k++) { OvCfg *c = ov[k].c; int md = c->mode, cx = c->x, cy = c->y, cs = c->sc;   // значения читаются один раз: сцена может сменить их из главного потока
+                        if (md & 1) DrawOv(fg, &ov[k], w * cx / 1000.f, h * cy / 1000.f, cs / 100.f, hk); }
                     GdipFlush(fg, FlushIntentionSync);
                 }
                 WriteBuf(swr, 0, bits, bytes, ts, dur);
                 for (int k = 0; k < nov; k++) if (oo[k].wr) {
                     for (DWORD *px = (DWORD *)oo[k].bits, n = (DWORD)oo[k].w * oo[k].h; n; n--) *px++ = 0xFF00FF00;     // чистый зелёный
-                    DrawOv(oo[k].g, &ov[k], (float)oo[k].dx, (float)oo[k].dy, ov[k].c->sc / 100.f, hk); GdipFlush(oo[k].g, FlushIntentionSync);
+                    if (ov[k].c->mode & 2) { DrawOv(oo[k].g, &ov[k], (float)oo[k].dx, (float)oo[k].dy, ov[k].c->sc / 100.f, hk); GdipFlush(oo[k].g, FlushIntentionSync); }   // не в режиме 2 (сейчас другая сцена) - остаётся чистый зелёный
                     WriteBuf(oo[k].wr, 0, oo[k].bits, oo[k].bytes, ts, dur);
                 }
                 next += interval; tn = Now();
@@ -8747,12 +8763,13 @@ static DWORD WINAPI Worker(LPVOID) {
             DeleteDC(mdc); DeleteObject(hb);
         }
     }
-    for (int k = 0; k < NOVL; k++) {
+    for (int k = 0; k < RMAX; k++) {
         if (oo[k].wr) { if (started) oo[k].wr->Finalize(); oo[k].wr->Release(); }
         if (oo[k].g) GdipDeleteGraphics(oo[k].g); if (oo[k].bmp) GdipDisposeImage((GpImage *)oo[k].bmp);
         if (oo[k].dc) DeleteDC(oo[k].dc); if (oo[k].hb) DeleteObject(oo[k].hb);
     }
     for (int k = 0; k < nov; k++) OvFree(&ov[k]);
+    Free(ov); Free(oo); Free(wp); Free(ui);
     if (sdc) ReleaseDC(NULL, sdc);
     if (swr) { if (started) swr->Finalize(); swr->Release(); swr = NULL; }
     if (aclip) { aclip->Release(); aclip = NULL; } if (aclient) { aclient->Release(); aclient = NULL; } AudFree();
@@ -9966,7 +9983,28 @@ static void Snap(Scene *sc) {                                                  /
     }
 }
 static const Ovr *FindOv(const Scene *sc, const wchar_t *stem) { for (int i = 0; i < sc->n; i++) if (!lstrcmpiW(sc->ov[i].stem, stem)) return &sc->ov[i]; return NULL; }
-static BOOL Differs(const Scene *sc) {                                         // текущая раскладка отличается от сцены (положения - по текущему монитору и по [OverlayPos])
+static void UMark(UItem *t, int mode, int sc) { if (sc > t->scAll) t->scAll = sc; if (mode == 2) { t->m2 = TRUE; if (sc > t->sc2) t->sc2 = sc; } }
+static UItem *UAdd(UItem *u, int *n, int cap, const wchar_t *stem) {
+    for (int i = 0; i < *n; i++) if (!lstrcmpiW(u[i].stem, stem)) return &u[i];
+    if (*n >= cap) return NULL;
+    UItem *t = &u[(*n)++]; memset(t, 0, sizeof *t); lstrcpynW(t->stem, stem, 64); return t;
+}
+static int Collect(UItem *u, int cap) {                                        // объединение для записи: пресеты с режимом ≠0 в текущей раскладке (первыми), затем в сценах по номерам; масштаб сцены - как будет у монитора записи
+    int n = 0; wchar_t mk[24]; MonKey(mk);
+    for (int i = 0; i < g_novc; i++) { OvCfg *c = &g_ovc[i]; if (!c->mode) continue; UItem *t = UAdd(u, &n, cap, c->stem); if (t) UMark(t, c->mode, c->sc); }
+    Scan();
+    for (int i = 0; i < nl; i++) {
+        Scene *s = Load(lst[i].num); if (!s) continue;
+        for (int k = 0; k < s->n; k++) {
+            const Ovr *o = &s->ov[k]; if (!o->mode) continue;
+            int sc = o->sc; for (int j = 0; j < o->np; j++) if (!lstrcmpiW(o->pos[j].mon, mk)) sc = o->pos[j].sc;
+            UItem *t = UAdd(u, &n, cap, o->stem); if (t) UMark(t, o->mode, sc);
+        }
+        Free(s);
+    }
+    return n;
+}
+static BOOL Differs(const Scene *sc) {                                        // текущая раскладка отличается от сцены (положения - по текущему монитору и по [OverlayPos])
     wchar_t mk[24]; MonKey(mk);
     for (int i = 0; i < g_novc; i++) {
         OvCfg *c = &g_ovc[i]; const Ovr *o = FindOv(sc, c->stem);
