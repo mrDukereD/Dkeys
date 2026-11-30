@@ -31,6 +31,7 @@ import android.widget.AdapterView
 import android.widget.ArrayAdapter
 import android.widget.Button
 import android.widget.CheckBox
+import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.SeekBar
@@ -80,6 +81,8 @@ class MainActivity : Activity() {
     private lateinit var expBar: SeekBar
     private lateinit var focusLabel: TextView
     private lateinit var expLabel: TextView
+    private lateinit var previewRow: LinearLayout
+    private lateinit var sliderCol: LinearLayout
     private lateinit var hint: TextView
     private var origBackground: android.graphics.drawable.Drawable? = null
     private lateinit var wifiInfo: TextView
@@ -164,10 +167,10 @@ class MainActivity : Activity() {
             override fun onStartTrackingTouch(s: SeekBar?) {}
             override fun onStopTrackingTouch(s: SeekBar?) {}
         }
-        focusLabel = TextView(this).apply { text = "Фокус" }
-        expLabel = TextView(this).apply { text = "Экспозиция" }
-        afBox = CheckBox(this).apply { text = "Авто"; isChecked = prefs.getBoolean("afAuto", true); setOnCheckedChangeListener { _, _ -> applyManual() } }
-        aeBox = CheckBox(this).apply { text = "Авто"; isChecked = prefs.getBoolean("aeAuto", true); setOnCheckedChangeListener { _, _ -> applyManual() } }
+        focusLabel = TextView(this).apply { text = "Фокус"; textSize = 12f; gravity = Gravity.CENTER_HORIZONTAL }
+        expLabel = TextView(this).apply { text = "Эксп."; textSize = 12f; gravity = Gravity.CENTER_HORIZONTAL }
+        afBox = CheckBox(this).apply { isChecked = prefs.getBoolean("afAuto", true); setOnCheckedChangeListener { _, _ -> applyManual() } }
+        aeBox = CheckBox(this).apply { isChecked = prefs.getBoolean("aeAuto", true); setOnCheckedChangeListener { _, _ -> applyManual() } }
         focusBar = SeekBar(this).apply { max = 100; progress = prefs.getInt("focus", 50); setOnSeekBarChangeListener(seek) }
         expBar = SeekBar(this).apply { max = 100; progress = prefs.getInt("exp", 50); setOnSeekBarChangeListener(seek) }
         // Phone capabilities: debugging only, hence a small "i".
@@ -186,16 +189,27 @@ class MainActivity : Activity() {
             }
         }
         hint = TextView(this).apply {
-            textSize = 12f
+            textSize = 10.5f
             text = "На ПК: adb forward tcp:${Protocol.PORT} tcp:${Protocol.PORT} (DKeys) или " +
                 "tcp:${Protocol.RAW_PORT} (ffplay, сырой H.264)."
         }
 
+        run {
+            val d = resources.displayMetrics.density
+            for (cb in listOf(previewBox, mirrorBox, wifiBox, lightBox, afBox, aeBox)) { cb.minHeight = (34 * d).toInt(); cb.minimumHeight = cb.minHeight }
+            startBtn.minHeight = 0; startBtn.minimumHeight = 0
+            status.textSize = 13f
+            status.maxLines = 1; status.ellipsize = android.text.TextUtils.TruncateAt.END
+            // one line: the text shrinks (13 → 9 sp) instead of wrapping
+            if (Build.VERSION.SDK_INT >= 26) status.setAutoSizeTextTypeUniformWithConfiguration(9, 13, 1, android.util.TypedValue.COMPLEX_UNIT_SP)
+        }
         controls = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             addView(status)
-            addView(camSpin)
-            addView(sizeSpin)
+            addView(LinearLayout(this@MainActivity).apply {
+                addView(camSpin, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+                addView(sizeSpin, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+            })
             addView(LinearLayout(this@MainActivity).apply {
                 addView(previewBox, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
                 addView(mirrorBox, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
@@ -218,14 +232,6 @@ class MainActivity : Activity() {
                     addView(capsBtn, LinearLayout.LayoutParams((40 * d).toInt(), (40 * d).toInt()))
                 }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
             })
-            val d0 = resources.displayMetrics.density
-            for ((lab, box, bar) in listOf<Triple<TextView, CheckBox, SeekBar>>(Triple(focusLabel, afBox, focusBar), Triple(expLabel, aeBox, expBar)))
-                addView(LinearLayout(this@MainActivity).apply {
-                    gravity = Gravity.CENTER_VERTICAL
-                    addView(lab, LinearLayout.LayoutParams((92 * d0).toInt(), WRAP_CONTENT))
-                    addView(box)
-                    addView(bar, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
-                })
             addView(LinearLayout(this@MainActivity).apply {
                 gravity = Gravity.CENTER_VERTICAL
                 addView(Button(this@MainActivity).apply {
@@ -244,7 +250,25 @@ class MainActivity : Activity() {
             orientation = LinearLayout.VERTICAL
             setPadding(32, 32, 32, 32)
             addView(controls)
-            addView(texture, LinearLayout.LayoutParams(MATCH_PARENT, 0).apply { topMargin = 24 })
+            // Preview on the left, two short vertical sliders (focus, exposure; each with "авто" above) on the right.
+            previewRow = LinearLayout(this@MainActivity).apply {
+                gravity = Gravity.CENTER_HORIZONTAL
+                addView(texture, LinearLayout.LayoutParams(0, 0))
+                val d = resources.displayMetrics.density
+                sliderCol = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.VERTICAL }
+                for ((lab, box, bar) in listOf<Triple<TextView, CheckBox, SeekBar>>(Triple(expLabel, aeBox, expBar), Triple(focusLabel, afBox, focusBar)))
+                    sliderCol.addView(LinearLayout(this@MainActivity).apply {
+                        orientation = LinearLayout.VERTICAL
+                        gravity = Gravity.CENTER_HORIZONTAL
+                        addView(lab, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+                        addView(TextView(this@MainActivity).apply { text = "авто"; textSize = 10f; gravity = Gravity.CENTER_HORIZONTAL; autoLabels.add(this) },
+                            LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+                        addView(box, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
+                        addView(VBar(this@MainActivity, bar), LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
+                    }, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
+                addView(sliderCol, LinearLayout.LayoutParams((56 * d).toInt(), 0))
+            }
+            addView(previewRow, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = 24 })
         }
         root.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> layoutPreview() }
         origBackground = window.decorView.background
@@ -317,11 +341,10 @@ class MainActivity : Activity() {
                 }
                 listOfNotNull(fast?.let { Mode(sz, it) }, Mode(sz, fps))
             }
-            val caps = ch.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES)
             Cam(id, "$id · $facing, $kind", modes, ch.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 0,
                 ch.get(CameraCharacteristics.LENS_FACING) == CameraMetadata.LENS_FACING_FRONT,
                 (ch.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f) > 0f,
-                caps != null && CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR in caps)
+                ch.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE) != null && ch.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE) != null)
         }.filter { it.modes.isNotEmpty() } +
             // Screen: always a 16:9 canvas, the phone screen is fitted into it (black bars), any rotation.
             Cam(StreamService.SOURCE_SCREEN, "Экран телефона",
@@ -435,7 +458,7 @@ class MainActivity : Activity() {
         if (white != whiteMode) {
             whiteMode = white
             val c = textColors()
-            for (t in listOf<TextView>(status, previewBox, mirrorBox, wifiBox, lightBox, wifiInfo, hint, focusLabel, expLabel, afBox, aeBox)) t.setTextColor(c)
+            for (t in listOf<TextView>(status, previewBox, mirrorBox, wifiBox, lightBox, wifiInfo, hint, focusLabel, expLabel, afBox, aeBox) + autoLabels) t.setTextColor(c)
             for (sp in listOf(camSpin, sizeSpin)) (sp.selectedView as? TextView)?.setTextColor(c.defaultColor)
             val box = if (white) android.content.res.ColorStateList(
                 arrayOf(intArrayOf(-android.R.attr.state_enabled), intArrayOf()), intArrayOf(0x66263238, 0xFF263238.toInt())) else null
@@ -449,9 +472,21 @@ class MainActivity : Activity() {
         val f = cam?.canFocus == true; val e = cam?.canExpose == true
         afBox.isEnabled = f; focusBar.isEnabled = f && !afBox.isChecked
         aeBox.isEnabled = e; expBar.isEnabled = e && !aeBox.isChecked
-        for (v in listOf<View>(focusLabel, afBox, focusBar)) v.alpha = if (f) 1f else 0.4f
-        for (v in listOf<View>(expLabel, aeBox, expBar)) v.alpha = if (e) 1f else 0.4f
+        for (v in listOf<View>(focusLabel, afBox, focusBar, autoLabels[1])) v.alpha = if (f) 1f else 0.4f
+        for (v in listOf<View>(expLabel, aeBox, expBar, autoLabels[0])) v.alpha = if (e) 1f else 0.4f
         focusBar.alpha = if (f && !afBox.isChecked) 1f else 0.5f; expBar.alpha = if (e && !aeBox.isChecked) 1f else 0.5f
+    }
+
+    private val autoLabels = mutableListOf<TextView>()
+
+    /** A short vertical slider: a SeekBar turned by 270° (top = more), as long as this view is tall. */
+    private class VBar(ctx: Context, val bar: SeekBar) : FrameLayout(ctx) {
+        init { addView(bar, LayoutParams(0, WRAP_CONTENT, Gravity.CENTER)); bar.rotation = 270f }
+        override fun onSizeChanged(w: Int, h: Int, ow: Int, oh: Int) {
+            super.onSizeChanged(w, h, ow, oh)
+            val lp = bar.layoutParams
+            if (lp.width != h) { lp.width = h; bar.post { bar.layoutParams = lp } }
+        }
     }
 
     private var whiteMode = false
@@ -464,7 +499,9 @@ class MainActivity : Activity() {
 
     private inner class TintAdapter<T>(items: List<T>) : ArrayAdapter<T>(this, android.R.layout.simple_spinner_dropdown_item, items) {
         override fun getView(position: Int, convertView: View?, parent: android.view.ViewGroup): View =
-            super.getView(position, convertView, parent).also { (it as? TextView)?.setTextColor(textColors().defaultColor) }
+            super.getView(position, convertView, parent).also {
+                (it as? TextView)?.apply { setTextColor(textColors().defaultColor); textSize = 13f; setPadding(paddingLeft, 4, paddingRight, 4); minHeight = 0; minimumHeight = 0 }
+            }
         override fun getDropDownView(position: Int, convertView: View?, parent: android.view.ViewGroup): View =
             super.getDropDownView(position, convertView, parent)  // the popup has the theme's own background
     }
@@ -487,7 +524,7 @@ class MainActivity : Activity() {
         syncManual()
         val screen = (camSpin.selectedItem as? Cam)?.isScreen == true
         previewBox.isEnabled = !screen
-        texture.visibility = if (screen) View.GONE else View.VISIBLE
+        previewRow.visibility = if (screen) View.GONE else View.VISIBLE
     }
 
     // ---- preview ----
@@ -512,22 +549,26 @@ class MainActivity : Activity() {
 
     /** Fixed portrait layout: the square controls block on top turns with the phone, the 9:16 preview below stays still. */
     private fun layoutPreview() {
-        val avail = (texture.parent as View).width - 64
+        val avail = (previewRow.parent as View).width - 64
         if (avail <= 0) return
         val screenH = resources.displayMetrics.heightPixels
-        val side = minOf(avail, screenH * 4 / 10)
+        val side = minOf(avail, screenH * 33 / 100)
         val vis = android.graphics.Rect().also { window.decorView.getWindowVisibleDisplayFrame(it) }
         // all the room under the controls block (the title bar is gone), 9:16 at most
-        val h = minOf(avail * 16 / 9, (vis.height() - 64 - side - 24).coerceAtLeast(screenH * 3 / 10))
-        val w = h * 9 / 16
+        val h0 = minOf(avail * 16 / 9, (vis.height() - 64 - side - 24).coerceAtLeast(screenH * 3 / 10))
+        val sliders = (56 * resources.displayMetrics.density).toInt()       // the slider column to the right of the preview
+        val w = minOf(h0 * 9 / 16, avail - sliders)
+        val h = w * 16 / 9
         val clp = controls.layoutParams as LinearLayout.LayoutParams
         if (clp.width != side || clp.height != side) {
             clp.width = side; clp.height = side; clp.gravity = Gravity.CENTER_HORIZONTAL
             controls.post { controls.layoutParams = clp }
         }
+        val slp = sliderCol.layoutParams
+        if (slp.height != h) { slp.height = h; sliderCol.post { sliderCol.layoutParams = slp } }
         val lp = texture.layoutParams as LinearLayout.LayoutParams
         if (lp.width != w || lp.height != h) {
-            lp.width = w; lp.height = h; lp.gravity = Gravity.CENTER_HORIZONTAL
+            lp.width = w; lp.height = h; lp.gravity = Gravity.TOP
             texture.post { texture.layoutParams = lp }
         }
     }

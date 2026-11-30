@@ -83,11 +83,9 @@ class CameraStreamer(
         val ch = (ctx.getSystemService(Context.CAMERA_SERVICE) as CameraManager).getCameraCharacteristics(cameraId)
         flash = ch.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
         minFocus = ch.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f
-        val caps = ch.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES)
-        if (caps != null && CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR in caps) {
-            expRange = ch.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)
-            isoRange = ch.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)
-        }
+        // MANUAL_SENSOR is not advertised by every phone (Huawei does not) but the ranges are: try the manual request anyway.
+        expRange = ch.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)
+        isoRange = ch.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)
         hsFps = highSpeedFps(ch, capW, capH, enc.fps)
         android.util.Log.i("WebCam", "camera $cameraId ${capW}x$capH stream ${enc.fps} fps, high-speed $hsFps")
         enc.start()
