@@ -4,6 +4,8 @@ static const wchar_t kEx3[] = LR"PY(# Проверка обновлений DKey
 Сам DKeys.exe в сеть не ходит - всё делает этот скрипт. Он смотрит последний релиз на GitHub, и если он новее установленной версии,
 спрашивает, скачать ли. По «Да» скачивает DKeys.exe, закрывает работающий DKeys (DKeys.exe do exit), заменяет файл и запускает новый.
 Старая версия остаётся рядом как DKeys.exe.old (на случай отката).
+Вместе с exe обновляются и другие файлы пакета релиза, если они уже лежат рядом с exe: dkvcam.dll (виртуальная камера) и webcam.apk
+(приложение для Android). Если dkvcam.dll занята Frame Server, новый файл остаётся рядом как dkvcam.dll.new.
 
 По умолчанию запускается раз в неделю из [Schedule] (строка «Проверка обновлений», выключается словом off в начале условия).
 Вручную:  python check_update.py --manual   (скажет и «у вас последняя версия», и об ошибках; без --manual скрипт молчит, пока нет новой версии)
@@ -70,6 +72,50 @@ def parse_tag(tag):
 
 def get(url, timeout=20):
     return urllib.request.urlopen(urllib.request.Request(url, headers={'User-Agent': 'DKeys-update', 'Accept': 'application/vnd.github+json'}), timeout=timeout)
+
+
+def fetch_extra(rel, name):
+    """Докачать файл пакета (dkvcam.dll, webcam.apk), если он уже есть рядом с exe. Возвращает замечание об ошибке или ''."""
+    dst = os.path.join(DIR, name)
+    a = next((x for x in rel.get('assets', []) if x.get('name', '').lower() == name.lower()), None)
+    if not a or not os.path.isfile(dst) or not str(a.get('browser_download_url', '')).startswith('https://github.com/'):
+        return ''
+    tmp = dst + '.new'
+    try:
+        h = hashlib.sha256()
+        size = 0
+        with get(a['browser_download_url'], 60) as r, open(tmp, 'wb') as f:
+            while True:
+                b = r.read(65536)
+                if not b:
+                    break
+                f.write(b)
+                h.update(b)
+                size += len(b)
+        dig = str(a.get('digest') or '')
+        if size != a.get('size', size) or size < 1000:
+            raise ValueError('неполный файл')
+        if dig.startswith('sha256:') and dig[7:].lower() != h.hexdigest():
+            raise ValueError('не совпала SHA-256')
+        with open(dst, 'rb') as f:
+            if hashlib.sha256(f.read()).hexdigest() == h.hexdigest():       # такой же - не трогаем
+                os.remove(tmp)
+                return ''
+    except Exception as e:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        return '%s: не скачан (%s)\n' % (name, e)
+    for attempt in range(2):
+        try:
+            os.replace(tmp, dst)
+            return ''
+        except PermissionError:
+            if attempt == 0 and name.lower().endswith('.dll'):             # dll держит Frame Server: останавливаем (нужны права админа)
+                subprocess.run(['net', 'stop', 'FrameServer'], creationflags=NOWIN, capture_output=True)
+                time.sleep(1)
+    return '%s: файл занят, новый лежит рядом как %s.new\n' % (name, name)
 
 
 def fail(text, code=1):
@@ -150,12 +196,15 @@ def main():
             os.replace(old, EXE)
         box('DKeys не закрылся, файл не заменён. Закройте DKeys и запустите проверку ещё раз (новый файл: %s).' % tmp, 0x10)
         return 3
+    extra = fetch_extra(rel, 'dkvcam.dll') + fetch_extra(rel, 'webcam.apk')
     if os.environ.get('DKEYS_ADMIN') == '0':                                         # [General] Admin=0: без прав (DKeys сам сбросит их, если запущен от админа)
         subprocess.Popen([EXE, '/noadmin'], cwd=DIR, creationflags=NOWIN | 0x00000008)
     elif ctypes.windll.shell32.IsUserAnAdmin():
         subprocess.Popen([EXE], cwd=DIR, creationflags=NOWIN | 0x00000008)        # DETACHED_PROCESS
     else:
         ctypes.windll.shell32.ShellExecuteW(None, 'runas', EXE, None, DIR, 1)     # DKeys нужно запускать от администратора
+    if extra:
+        box('DKeys обновлён, но не все файлы пакета:\n' + extra, 0x30)
     return 0
 
 

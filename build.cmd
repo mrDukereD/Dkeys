@@ -40,6 +40,8 @@ rem bundled camera overlay presets: same names are updated, other user files sta
 if exist overlays\cam if not exist "%DEST%\overlays\cam" mkdir "%DEST%\overlays\cam"
 if exist overlays\cam copy /y overlays\cam\* "%DEST%\overlays\cam\" >nul
 echo installed %DEST%\DKeys.exe
+rem Android app WebCam (phone camera / monitor): the ready APK goes next to the exe to be installed on phones
+if exist android\webcam.apk copy /y android\webcam.apk "%DEST%\webcam.apk" >nul
 rem dkvcam.dll: build into obj\vcamb (Frame Server may hold obj\vcam), copy to DEST if changed; DKeys has already exited and removed the camera.
 rem File busy (Frame Server) - net stop FrameServer and retry. A DLL failure does not break the exe install. HKLM registration points to DEST\dkvcam.dll (once, via the tray menu).
 set "VOUT=obj\vcamb"

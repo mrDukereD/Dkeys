@@ -28,3 +28,9 @@ records/
 shots/
 src/*.png
 !src/icon.png
+
+# Android (WebCam): build output
+android/**/build/
+android/**/.gradle/
+android/**/.kotlin/
+android/**/local.properties

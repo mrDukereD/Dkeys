@@ -1,0 +1,12 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>WebCam latency</title>
+<style>
+  body { margin: 0; background: #000; color: #fff; font: 700 14vw/1 Consolas, monospace; display: grid; place-items: center; height: 100vh; }
+  small { font-size: 2vw; font-weight: 400; color: #888; display: block; text-align: center; }
+</style>
+<div><div id="t">0.000</div><small>Наведи камеру телефона на эти цифры, поставь окно ffplay рядом и сделай скриншот: задержка = разница чисел.</small></div>
+<script>
+  const t = document.getElementById('t'), t0 = performance.now();
+  (function f() { t.textContent = ((performance.now() - t0) / 1000).toFixed(3); requestAnimationFrame(f); })();
+</script>
