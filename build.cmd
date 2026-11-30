@@ -38,7 +38,7 @@ copy /y obj\DKeys.exe "%DEST%\DKeys.exe" >nul || (echo copy to %DEST% failed - D
 if exist "%DEST%\calendars" (copy /y calendars\*.py "%DEST%\calendars\" >nul & copy /y calendars\README.md "%DEST%\calendars\" >nul)
 rem bundled camera overlay presets: same names are updated, other user files stay
 if exist overlays\cam if not exist "%DEST%\overlays\cam" mkdir "%DEST%\overlays\cam"
-if exist overlays\cam copy /y overlays\cam\* "%DEST%\overlays\cam\" >nul
+if exist overlays\cam xcopy /d /y overlays\cam\* "%DEST%\overlays\cam\" >nul
 echo installed %DEST%\DKeys.exe
 rem Android app WebCam (phone camera / monitor): the ready APK goes next to the exe to be installed on phones
 if exist android\webcam.apk copy /y android\webcam.apk "%DEST%\webcam.apk" >nul

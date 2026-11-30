@@ -1,7 +1,6 @@
 {
   "dkeys_camera": "",
   "width": 480, "height": 270,
-  "mirror": true,
   "shape": "round",
   "radius": 24,
   "border": { "width": 3, "color": "FFFFFF", "opacity": 100 },

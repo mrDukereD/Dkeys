@@ -1,7 +1,6 @@
 {
   "dkeys_camera": "",
   "width": 360, "height": 360,
-  "mirror": true,
   "mask": "маска.svg",
   "border": { "width": 4, "color": "FFC83D", "opacity": 100 },
   "shadow": { "size": 14, "opacity": 45, "x": 0, "y": 6 }

@@ -1,0 +1,9 @@
+{
+  "dkeys_camera": "",
+  "width": 270, "height": 480,
+  "rotate": 90,
+  "shape": "round",
+  "radius": 24,
+  "border": { "width": 3, "color": "FFFFFF", "opacity": 100 },
+  "shadow": { "size": 10, "opacity": 35, "x": 0, "y": 4 }
+}
