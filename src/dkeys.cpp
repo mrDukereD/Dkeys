@@ -9180,7 +9180,7 @@ static void OvConfig(const wchar_t *force = NULL) {      // force - пресет
     ForceFg(ocw[ncw - 1].h); SetFocus(ocw[ncw - 1].h); Toast(Tr(L_REC_OV_HINT));
 }
 static HMONITOR dragMon;
-static HMENU Menu(void); static void Cmd(int c); static void LvSync(void); static void MiniSync(void); static void PopupMenu(HWND h);
+static HMENU Menu(void); static void Cmd(int c); static void LvSync(void); static void MiniSync(void); static void PopupMenu(HWND h); static void ScbSync(void); static void ScbRefresh(void);
 static HWND gwh, xwh; static int bSide = 1, mGS, mXS, bGX, bGY;      // шестерёнка (настройки) и крестик (выход) рядом с кнопкой записи
 static void SavePos(void) {
     RECT r; if (!hw || !GetWindowRect(hw, &r)) return;
@@ -9393,7 +9393,7 @@ static void MiniSync(void) {
     if (!hw) {
         if (gwh) { HWND t = gwh; gwh = NULL; DestroyWindow(t); }
         if (xwh) { HWND t = xwh; xwh = NULL; DestroyWindow(t); }
-        return;
+        ScbSync(); return;
     }
     RECT r; if (!GetWindowRect(hw, &r)) return;
     int S = r.bottom - r.top;
@@ -9420,6 +9420,7 @@ static void MiniSync(void) {
     UINT fl = SWP_NOACTIVATE | SWP_NOZORDER | (vis ? SWP_SHOWWINDOW : SWP_HIDEWINDOW);
     if (gwh) SetWindowPos(gwh, NULL, gx, gy, GS, GS, fl);
     if (xwh) SetWindowPos(xwh, NULL, xx, xy, XS, XS, fl);
+    ScbSync();
 }
 static void OpenMode(BOOL a) {                                    // a: диктофон; повторный вызов - старт, потом стоп; другой режим - переключает кнопку
     if (recording) { Stop(); return; }
@@ -9980,7 +9981,7 @@ static BOOL Differs(const Scene *sc) {                                         /
     }
     return FALSE;
 }
-static void SetCur(int num) { g_scene = num; wchar_t v[12]; wsprintfW(v, L"%d", num); IniSet(L"Overlay", L"Scene", v); }
+static void SetCur(int num) { g_scene = num; wchar_t v[12]; wsprintfW(v, L"%d", num); IniSet(L"Overlay", L"Scene", v); ScbRefresh(); }
 static void Apply(const Scene *sc) {                                           // сцена -> g_ovc / g_opos и ini; пресеты не из сцены выключаются
     for (int i = 0; i < g_novc; i++) if (!FindOv(sc, g_ovc[i].stem)) g_ovc[i].mode = 0;
     for (int k = 0; k < sc->n; k++) {
@@ -10114,8 +10115,127 @@ static void Cmd(int c) {
     else if (c == 1373 && tgt) Delete(tgt);
     else if (c == 1390) { g_rSceneBtn = !g_rSceneBtn; IniSet(L"Overlay", L"SceneButtons", g_rSceneBtn ? L"1" : L"0"); }
     else if (c == 1391) { wchar_t d[MAX_PATH]; lstrcpynW(d, g_dir, MAX_PATH); Cat(d, MAX_PATH, L"overlays"); CreateDirectoryW(d, NULL); Cat(d, MAX_PATH, L"\\scenes"); CreateDirectoryW(d, NULL); ShellExecuteW(NULL, L"open", d, NULL, NULL, SW_SHOWNORMAL); }
+    ScbRefresh();                                                               // кнопки сцен под кнопкой записи: список/выключатель могли измениться
 }
 }   // namespace ScNs
+/* --- кнопки сцен 1..5 под полосой «кнопка записи + уровни + шестерёнка»: одно окно из круглых кнопок (только для номеров, к которым привязана сцена);
+   список (номер кнопки, сцена, имя) держится в памяти и обновляется после операций ScNs и раз в ~1,5 с (ручные правки папки), в WM_PAINT диск не читается --- */
+static HWND scw, sctip; static int scN, scB[5], scNum[5], scW, scH, scD, scHot = -1; static wchar_t scNm[5][64]; static BOOL scLoaded, scMenu; static wchar_t scSig[500], scTipTx[100];
+static void ScbLoad(void) {
+    ScNs::Scan(); scN = 0; wchar_t sg[500]; sg[0] = 0; int cur = g_scene; wchar_t t[12];
+    for (int b = 1; b <= 5; b++) for (int i = 0; i < ScNs::nl; i++) if (ScNs::lst[i].button == b) {
+        scB[scN] = b; scNum[scN] = ScNs::lst[i].num; lstrcpynW(scNm[scN], ScNs::lst[i].name, 64);
+        wsprintfW(t, L"%d:%d|", b, scNum[scN]); Cat(sg, 500, t); Cat(sg, 500, scNm[scN]); Cat(sg, 500, L"|"); scN++; break;
+    }
+    wsprintfW(t, L"c%d", cur); Cat(sg, 500, t); scLoaded = TRUE;
+    if (lstrcmpW(sg, scSig)) { lstrcpyW(scSig, sg); if (scw) InvalidateRect(scw, NULL, FALSE); }
+}
+static int ScbHit(int x, int y) { int g = scD / 8 < 2 ? 2 : scD / 8; for (int i = 0; i < scN; i++) { int cx = i * (scD + g); if (x >= cx && x < cx + scD && y >= 0 && y < scD) return i; } return -1; }
+static LRESULT CALLBACK ScTipProc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    if (m == WM_ERASEBKGND) return 1;
+    if (m == WM_NCHITTEST) return HTTRANSPARENT;
+    if (m == WM_PAINT) {
+        PAINTSTRUCT ps; HDC dc = BeginPaint(h, &ps); RECT r; GetClientRect(h, &r);
+        HBRUSH bg = CreateSolidBrush(RGB(32, 33, 36)), bd = CreateSolidBrush(RGB(80, 82, 88)); FillRect(dc, &r, bd); RECT q = {1, 1, r.right - 1, r.bottom - 1}; FillRect(dc, &q, bg);
+        HGDIOBJ of = SelectObject(dc, GetStockObject(DEFAULT_GUI_FONT)); SetBkMode(dc, TRANSPARENT); SetTextColor(dc, RGB(240, 240, 240));
+        DrawTextW(dc, scTipTx, -1, &q, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        SelectObject(dc, of); DeleteObject(bg); DeleteObject(bd); EndPaint(h, &ps); return 0;
+    }
+    return DefWindowProcW(h, m, w, l);
+}
+static void ScbTip(BOOL show) {
+    if (!show || scHot < 0 || scHot >= scN) { if (sctip) ShowWindow(sctip, SW_HIDE); return; }
+    if (scNm[scHot][0]) lstrcpynW(scTipTx, scNm[scHot], 100); else wsprintfW(scTipTx, Tr(L_SC_APPLIED), scNum[scHot]);
+    if (!sctip) {
+        RegClass(L"DKRecScTip", ScTipProc, 0);
+        sctip = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, L"DKRecScTip", L"", WS_POPUP, 0, 0, 10, 10, NULL, NULL, g_inst, NULL);
+        if (!sctip) return; SetWindowDisplayAffinity(sctip, 0x11);
+    }
+    HDC dc = GetDC(sctip); HGDIOBJ of = SelectObject(dc, GetStockObject(DEFAULT_GUI_FONT)); SIZE sz = {0, 0}; GetTextExtentPoint32W(dc, scTipTx, lstrlenW(scTipTx), &sz); SelectObject(dc, of); ReleaseDC(sctip, dc);
+    int W = sz.cx + 16, H = sz.cy + 8; POINT p; GetCursorPos(&p); MONITORINFO mi; mi.cbSize = sizeof mi; GetMonitorInfoW(MonitorFromPoint(p, MONITOR_DEFAULTTONEAREST), &mi);
+    int x = p.x - W / 2, y = p.y + 22;
+    if (y + H > mi.rcMonitor.bottom) y = p.y - H - 8;
+    if (x + W > mi.rcMonitor.right) x = mi.rcMonitor.right - W; if (x < mi.rcMonitor.left) x = mi.rcMonitor.left;
+    SetWindowPos(sctip, HWND_TOPMOST, x, y, W, H, SWP_NOACTIVATE | SWP_SHOWWINDOW); InvalidateRect(sctip, NULL, FALSE);
+}
+static LRESULT CALLBACK ScbProc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    switch (m) {
+    case WM_ERASEBKGND: return 1;
+    case WM_SETCURSOR: SetCursor(LoadCursorW(NULL, IDC_HAND)); return TRUE;
+    case WM_MOUSEACTIVATE: return MA_NOACTIVATE;
+    case WM_TIMER:
+        if (w == 2) { KillTimer(h, 2); ScbTip(TRUE); }
+        else if (w == 1 && !scMenu && !g_menuOpen) ScbRefresh();
+        return 0;
+    case WM_MOUSEMOVE: {
+        int i = ScbHit((short)LOWORD(l), (short)HIWORD(l));
+        TRACKMOUSEEVENT te = {sizeof te, TME_LEAVE, h, 0}; TrackMouseEvent(&te);
+        if (i != scHot) { scHot = i; ScbTip(FALSE); KillTimer(h, 2); if (i >= 0) SetTimer(h, 2, 350, NULL); }
+        return 0;
+    }
+    case WM_MOUSELEAVE: scHot = -1; KillTimer(h, 2); ScbTip(FALSE); return 0;
+    case WM_LBUTTONUP: { int i = ScbHit((short)LOWORD(l), (short)HIWORD(l)); if (i >= 0) { int n = scNum[i]; ScbTip(FALSE); ScNs::Do(n); } return 0; }
+    case WM_RBUTTONUP: {
+        int i = ScbHit((short)LOWORD(l), (short)HIWORD(l)); if (i < 0) return 0;
+        ScbTip(FALSE); POINT p; GetCursorPos(&p); ForceFg(h); scMenu = TRUE;
+        HMENU mn = ScNs::Menu(scNum[i]); int c = (int)TrackPopupMenu(mn, TPM_RETURNCMD | TPM_RIGHTBUTTON, p.x, p.y, 0, h, NULL);
+        DestroyMenu(mn); PostMessageW(h, WM_NULL, 0, 0); scMenu = FALSE; if (c) Cmd(c); else ScbRefresh();
+        return 0;
+    }
+    case WM_PAINT: {
+        PAINTSTRUCT ps; HDC dc = BeginPaint(h, &ps); RECT r; GetClientRect(h, &r);
+        HBRUSH bg = CreateSolidBrush(RGB(32, 33, 36)); FillRect(dc, &r, bg); DeleteObject(bg);
+        MiniGp(); GpGraphics *g = NULL; BOOL aa = mtokOn && GdipCreateFromHDC(dc, &g) == Ok && g;
+        if (aa) GdipSetSmoothingMode(g, SmoothingModeAntiAlias);
+        int gp = scD / 8 < 2 ? 2 : scD / 8;
+        HFONT f = CreateFontW(-scD * 52 / 100, 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0, L"Segoe UI"); HGDIOBJ of = SelectObject(dc, f); SetBkMode(dc, TRANSPARENT);
+        for (int i = 0; i < scN; i++) {
+            int x = i * (scD + gp); BOOL cur = scNum[i] == g_scene;
+            if (aa) {
+                GpBrush *br = NULL; GpPen *pn = NULL;
+                if (GdipCreateSolidFill(cur ? 0xFF0A84FF : 0xFF202124, (GpSolidFill **)&br) == Ok) { GdipFillEllipse(g, br, (float)x + 0.5f, 0.5f, (float)scD - 1.5f, (float)scD - 1.5f); GdipDeleteBrush(br); }
+                if (GdipCreatePen1(cur ? 0xFFF2F2F2 : 0xFF505258, 1.5f, UnitPixel, &pn) == Ok && pn) { GdipDrawEllipse(g, pn, (float)x + 0.75f, 0.75f, (float)scD - 2.f, (float)scD - 2.f); GdipDeletePen(pn); }
+            }
+            wchar_t t[4]; wsprintfW(t, L"%d", scB[i]); RECT q = {x, 0, x + scD, scD}; SetTextColor(dc, cur ? RGB(255, 255, 255) : RGB(240, 240, 240));
+            DrawTextW(dc, t, -1, &q, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        }
+        SelectObject(dc, of); DeleteObject(f); if (g) GdipDeleteGraphics(g);
+        EndPaint(h, &ps); return 0;
+    }
+    case WM_DESTROY: KillTimer(h, 1); KillTimer(h, 2); if (sctip) { HWND t = sctip; sctip = NULL; DestroyWindow(t); } scw = NULL; scHot = -1; return 0;
+    }
+    return DefWindowProcW(h, m, w, l);
+}
+static void ScbSync(void) {                                                     // видимость и позиция: только кэш списка, диск не читается (кроме первого показа)
+    BOOL want = hw && !aud && g_rSceneBtn;
+    if (want && !scLoaded) ScbLoad();
+    if (!want) scLoaded = FALSE;
+    if (!want || !scN) { if (scw) DestroyWindow(scw); return; }
+    RECT r; if (!GetWindowRect(hw, &r)) return;
+    if (!IsWindowVisible(hw)) { if (scw) ShowWindow(scw, SW_HIDE); return; }
+    int S = r.bottom - r.top, GS = S * 72 / 100; if (GS < 32) GS = 32; int XS = S * 34 / 100; if (XS < 12) XS = 12;
+    int D = S * 58 / 100; if (D < 22) D = 22; int gp = D / 8 < 2 ? 2 : D / 8, gap = 4, W = scN * D + (scN - 1) * gp;
+    MONITORINFO mi; mi.cbSize = sizeof mi; GetMonitorInfoW(MonitorFromWindow(hw, MONITOR_DEFAULTTONEAREST), &mi);
+    int sb = r.bottom > bGY + GS ? r.bottom : bGY + GS;                         // низ полосы: кнопка / шестерёнка
+    int x = bSide > 0 ? r.left : r.right - W, y = sb + gap;
+    if (y + D > mi.rcMonitor.bottom) { int st = r.top < bGY - XS ? r.top : bGY - XS; if (st < mi.rcMonitor.top) st = mi.rcMonitor.top; y = st - gap - D; }   // снизу не влезает - над полосой
+    if (x + W > mi.rcMonitor.right) x = mi.rcMonitor.right - W; if (x < mi.rcMonitor.left) x = mi.rcMonitor.left;
+    BOOL rg = FALSE;
+    if (!scw) {
+        RegClass(L"DKRecScn", ScbProc, 0);
+        scw = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, L"DKRecScn", L"", WS_POPUP, x, y, W, D, NULL, NULL, g_inst, NULL);
+        if (!scw) return;
+        SetWindowDisplayAffinity(scw, 0x11);                                    // в видео не попадает
+        SetTimer(scw, 1, 1500, NULL); rg = TRUE;
+    } else if (scW != W || scH != D) rg = TRUE;
+    scD = D;
+    if (rg) {
+        HRGN u = NULL; for (int i = 0; i < scN; i++) { HRGN e = CreateEllipticRgn(i * (D + gp), 0, i * (D + gp) + D + 1, D + 1); if (u) { CombineRgn(u, u, e, RGN_OR); DeleteObject(e); } else u = e; }
+        SetWindowRgn(scw, u, TRUE); scW = W; scH = D; InvalidateRect(scw, NULL, FALSE);
+    }
+    SetWindowPos(scw, HWND_TOPMOST, x, y, W, D, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+}
+static void ScbRefresh(void) { if (hw || scw) { ScbLoad(); ScbSync(); } }
 static void SceneRun(int n) { if (n) ScNs::Do(n); else ScNs::Next(); }
 static void SceneBtn(int b) { ScNs::ByBtn(b); }
 static HMENU OvMenu(void) {
