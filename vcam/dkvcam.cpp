@@ -429,11 +429,11 @@ HRESULT MediaStream::Init(IMFMediaSource *src, DWORD id)
     hr = MFCreateEventQueue(&queue);
     if (FAILED(hr)) return hr;
 
-    // Режимы: NV12 1920x1080@30 (первый - по умолчанию) и 1280x720@30, затем вертикальные 1080x1920 и 720x1280 (для программ с портретом).
+    // Режимы: NV12 1920x1080@30 (первый - по умолчанию) , 1280x720@30 и 3840x2160@30, затем вертикальные 1080x1920, 720x1280 и 2160x3840 (для программ с портретом).
     // Конвертер YUY2 в Frame Server (DirectShow-мост) портит кадры с шириной не кратной 64 (1080, 720): NV12 чистый, YUY2 - с перекосом.
-    static const int kSz[4][2] = { {1920, 1080}, {1280, 720}, {1080, 1920}, {720, 1280} };
-    IMFMediaType *types[4] = {};
-    for (int i = 0; i < 4; i++)
+    static const int kSz[6][2] = { {1920, 1080}, {1280, 720}, {3840, 2160}, {1080, 1920}, {720, 1280}, {2160, 3840} };
+    IMFMediaType *types[6] = {};
+    for (int i = 0; i < 6; i++)
     {
         IMFMediaType *t;
         hr = MFCreateMediaType(&t);
@@ -450,7 +450,7 @@ HRESULT MediaStream::Init(IMFMediaSource *src, DWORD id)
         t->SetUINT32(MF_MT_AVG_BITRATE, (UINT32)((UINT64)kSz[i][0] * kSz[i][1] * 3 / 2 * 8 * 30));
         types[i] = t;
     }
-    hr = MFCreateStreamDescriptor(id, 4, types, &desc);
+    hr = MFCreateStreamDescriptor(id, 6, types, &desc);
     if (SUCCEEDED(hr))
     {
         desc->SetGUID(MF_DEVICESTREAM_STREAM_CATEGORY, DK_PINNAME_VIDEO_CAPTURE);
@@ -459,7 +459,7 @@ HRESULT MediaStream::Init(IMFMediaSource *src, DWORD id)
         hr = desc->GetMediaTypeHandler(&mh);
         if (SUCCEEDED(hr)) { hr = mh->SetCurrentMediaType(types[0]); mh->Release(); }
     }
-    for (int i = 0; i < 4; i++) if (types[i]) types[i]->Release();
+    for (int i = 0; i < 6; i++) if (types[i]) types[i]->Release();
     return hr;
 }
 

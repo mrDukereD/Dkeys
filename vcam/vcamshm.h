@@ -13,11 +13,11 @@
 // SDDL: полный доступ SYSTEM и администраторам, LOCAL SERVICE; чтение и запись - интерактивным пользователям
 #define VCAM_SHM_SDDL  L"D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;LS)(A;;GRGW;;;IU)"
 #define VCAM_MAGIC     0x43564B44u          // "DKVC"
-#define VCAM_VERSION   2
+#define VCAM_VERSION   3
 #define VCAM_HDR       4096
-#define VCAM_MAXW      1920
-#define VCAM_MAXH      1080
-#define VCAM_BUFSZ     (VCAM_MAXW * VCAM_MAXH * 3 / 2)     // 3110400, кратно 8
+#define VCAM_MAXW      3840
+#define VCAM_MAXH      2160
+#define VCAM_BUFSZ     (VCAM_MAXW * VCAM_MAXH * 3 / 2)     // 12441600, кратно 8
 #define VCAM_NBUF      3
 #define VCAM_SHM_SIZE  (VCAM_HDR + VCAM_NBUF * VCAM_BUFSZ)
 #define VCAM_STALE_MS  1000                 // кадр старше - «нет сигнала»
@@ -35,7 +35,7 @@ struct VcamShm
 {
     unsigned int magic, version, hdrSize, bufSize;
     volatile long open;                     // DLL: 1 - камеру открыли (Start потока), 0 - закрыли (Stop/Shutdown)
-    unsigned int camW, camH;                // DLL: согласованный размер камеры (1920x1080, 1280x720, 1080x1920 или 720x1280; пока 0 - 1920x1080)
+    unsigned int camW, camH;                // DLL: согласованный размер камеры (1920x1080, 1280x720, 3840x2160, 1080x1920, 720x1280 или 2160x3840; пока 0 - 1920x1080)
     unsigned int pad0;
     volatile unsigned long long hb;         // DLL: GetTickCount64() на каждом выданном кадре (и при Start)
     volatile long last;                     // DKeys: индекс последнего опубликованного буфера
