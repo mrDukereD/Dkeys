@@ -36,6 +36,9 @@ for /l %%i in (1,1,10) do (tasklist /fi "imagename eq DKeys.exe" 2>nul | find /i
 tasklist /fi "imagename eq DKeys.exe" 2>nul | find /i "DKeys.exe" >nul && (taskkill /f /im DKeys.exe >nul 2>&1 & ping -n 2 127.0.0.1 >nul)
 copy /y obj\DKeys.exe "%DEST%\DKeys.exe" >nul || (echo copy to %DEST% failed - DKeys may run as admin, start build as administrator & exit /b 1)
 if exist "%DEST%\calendars" (copy /y calendars\*.py "%DEST%\calendars\" >nul & copy /y calendars\README.md "%DEST%\calendars\" >nul)
+rem bundled camera overlay presets: same names are updated, other user files stay
+if exist overlays\cam if not exist "%DEST%\overlays\cam" mkdir "%DEST%\overlays\cam"
+if exist overlays\cam copy /y overlays\cam\* "%DEST%\overlays\cam\" >nul
 echo installed %DEST%\DKeys.exe
 rem dkvcam.dll: build into obj\vcamb (Frame Server may hold obj\vcam), copy to DEST if changed; DKeys has already exited and removed the camera.
 rem File busy (Frame Server) - net stop FrameServer and retry. A DLL failure does not break the exe install. HKLM registration points to DEST\dkvcam.dll (once, via the tray menu).

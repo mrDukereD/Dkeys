@@ -1,0 +1,8 @@
+{
+  "dkeys_camera": "",
+  "width": 360, "height": 360,
+  "mirror": true,
+  "shape": "circle",
+  "border": { "width": 4, "color": "FFFFFF", "opacity": 100 },
+  "shadow": { "size": 12, "opacity": 40, "x": 0, "y": 4 }
+}

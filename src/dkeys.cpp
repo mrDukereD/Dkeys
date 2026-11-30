@@ -1286,6 +1286,7 @@ PowerShell=powershell.exe
 ;   режим: 0 выкл | 1 на видео | 2 отдельный mp4 на зелёном фоне (хромакей); x,y - положение в промилле кадра; масштаб в %
 ;   x,y и масштаб задаются в меню "Настроить положение и размер всех" (все включённые оверлеи сразу)
 ;   для каждого монитора положение хранится отдельно: секция [OverlayPos], имя_пресета|DISPLAYn=x,y,масштаб (создаётся при настройке)
+;   веб-камера как оверлей: json с ключом "dkeys_camera" в overlays\ (готовые - overlays\cam\); строка имя=режим,x,y,масштаб такая же; поля пресета - в README
 ;имя_пресета=1,700,650,100
 ; Record: 1 оверлеи включены (пишутся по режиму пресета, а при Show=1 видны на экране) | 0 выключены все: ни в записи, ни на экране (режимы пресетов сохраняются)
 ;Record=1
@@ -5929,6 +5930,7 @@ static BOOL CamRecOn(const wchar_t *n) { return CamRecNs::On(n); }
    камера -> SampleGrabber RGB24 (callback BufferCB копирует последний кадр) -> NullRenderer. Если камеру держит окно «Вебкамера» (g_camBusy), своего графа нет:
    кадры приходят из FrameCb окна (CamSrcFeed). Регистратор камеры отпускает её сам (CamRecNs::Yield). Нет ссылок - граф закрывается через LINGER мс (частые ShowSync не открывают камеру заново).
    Потребитель берёт кадр функцией Pull (масштабирует cover прямо в буфер оверлея); камера занята / не открылась / кадры не идут - Pull возвращает -1, рисуется заглушка. */
+struct CamPrm { int rot, mirror, crop[4], cropPct[4], fit; };       // rotate (0..3 x 90° по часовой), mirror, crop (top,right,bottom,left; px или % по cropPct), fit (0 cover, 1 contain)
 namespace CamSrcNs {
 #define SRC_N 6
 #define SRC_LINGER 2500
@@ -5948,10 +5950,10 @@ struct Src {
     int gw, gh; BOOL gtop;                                     // формат своего графа
     CRITICAL_SECTION fcs; BYTE *buf; long bcap; int w, h; BOOL top; DWORD frame, lastT;     // последний кадр (под fcs)
 };
-static Src sr[SRC_N]; static CRITICAL_SECTION tcs, ocs; static HANDLE th, wake; static volatile LONG stopF, st;     // tcs - таблица, ocs - открытие/закрытие графов
+static Src sr[SRC_N]; static CRITICAL_SECTION tcs, ocs; static HANDLE th, wake, fev; static volatile LONG stopF, st;     // tcs - таблица, ocs - открытие/закрытие графов
 static void Init(void) {
     if (InterlockedCompareExchange(&st, 1, 0) == 0) {
-        InitializeCriticalSection(&tcs); InitializeCriticalSection(&ocs); wake = CreateEventW(NULL, FALSE, FALSE, NULL);
+        InitializeCriticalSection(&tcs); InitializeCriticalSection(&ocs); wake = CreateEventW(NULL, FALSE, FALSE, NULL); fev = CreateEventW(NULL, FALSE, FALSE, NULL);
         for (int i = 0; i < SRC_N; i++) { InitializeCriticalSection(&sr[i].fcs); }
         st = 2;
     } else while (st != 2) Sleep(0);
@@ -5962,8 +5964,9 @@ static void Put(Src *q, const BYTE *b, long n, int w, int h, BOOL top) {
     if (need > q->bcap) { Free(q->buf); q->buf = (BYTE *)Alloc(need); q->bcap = q->buf ? need : 0; }
     if (q->buf) { memcpy(q->buf, b, need); q->w = w; q->h = h; q->top = top; q->frame++; q->lastT = GetTickCount(); }
     LeaveCriticalSection(&q->fcs);
+    SetEvent(fev);
 }
-static void CbPut(int i, const BYTE *b, long n) { Src *s = &sr[i]; { static int cnt; if (cnt++ % 30 == 0) Log(L"DBG cbput %d n=%ld gw=%d gh=%d", i, n, s->gw, s->gh); } if (n > 0 && s->gw > 0) Put(s, b, n, s->gw, s->gh, s->gtop); }
+static void CbPut(int i, const BYTE *b, long n) { Src *s = &sr[i]; if (n > 0 && s->gw > 0) Put(s, b, n, s->gw, s->gh, s->gtop); }
 static Cb<0> cb0; static Cb<1> cb1; static Cb<2> cb2; static Cb<3> cb3; static Cb<4> cb4; static Cb<5> cb5;
 static ISampleGrabberCB *const cbs[SRC_N] = { &cb0, &cb1, &cb2, &cb3, &cb4, &cb5 };
 static void Feed(const BYTE *b, long n, int w, int h, BOOL top) { if (st == 2) for (int i = 0; i < SRC_N; i++) if (sr[i].win) Put(&sr[i], b, n, w, h, top); }
@@ -6040,7 +6043,7 @@ static BOOL Open(Src *s) {                                     // под ocs; н
         if (cmt.cbFormat) CoTaskMemFree(cmt.pbFormat);
         if (cmt.pUnk) cmt.pUnk->Release();
     }
-    if (ok) { HRESULT h1 = s->sg->SetCallback(cbs[s - sr], 1), h2 = s->gb->QueryInterface(IID_IMediaControl, (void **)&s->mc), h3 = s->mc ? s->mc->Run() : -1; Log(L"DBG cb %x qi %x run %x", h1, h2, h3); ok = SUCCEEDED(h2) && SUCCEEDED(h3); }
+    if (ok) ok = SUCCEEDED(s->gb->QueryInterface(IID_IMediaControl, (void **)&s->mc)) && SUCCEEDED(s->mc->Run());
     if (!ok) { Close(s); return FALSE; }
     s->own = TRUE; Log(L"cam src %s: open %dx%d", s->key, s->gw, s->gh);
     return TRUE;
@@ -6127,44 +6130,73 @@ static void Drop(const wchar_t *key) {                         // окно «В�
     LeaveCriticalSection(&ocs);
 }
 static void Stop(void) { if (th) { stopF = 1; SetEvent(wake); WaitForSingleObject(th, 10000); CloseHandle(th); th = NULL; } }
-static void Smp(const BYTE *buf, int ss, int w, int h, BOOL top, int sx, int sy, int *r, int *g, int *b) {      // билинейная выборка в 16.16
-    int mx = (w - 1) << 16, my = (h - 1) << 16;
-    if (sx < 0) sx = 0; if (sx > mx) sx = mx; if (sy < 0) sy = 0; if (sy > my) sy = my;
-    int ix = sx >> 16, fx = (sx >> 8) & 255, iy = sy >> 16, fy = (sy >> 8) & 255, ix1 = ix + 1 < w ? ix + 1 : ix, iy1 = iy + 1 < h ? iy + 1 : iy;
-    const BYTE *r0 = buf + (size_t)(top ? iy : h - 1 - iy) * ss, *r1 = buf + (size_t)(top ? iy1 : h - 1 - iy1) * ss;
-    for (int c = 0; c < 3; c++) {
-        int a = r0[ix * 3 + c] * (256 - fx) + r0[ix1 * 3 + c] * fx, d = r1[ix * 3 + c] * (256 - fx) + r1[ix1 * 3 + c] * fx;
-        int v = (a * (256 - fy) + d * fy) >> 16;
-        if (c == 0) *b += v; else if (c == 1) *g += v; else *r += v;                    // кадр RGB24 хранится как B,G,R
-    }
+static void MapF(int rot, int mir, int w, int h, int rw, long long cl, long long ct, long long u, long long v, int *sx, int *sy) {   // точка вида (после rotate, mirror, crop; 16.16) -> точка исходного кадра (16.16)
+    long long xx = u + cl, yy = v + ct, W16 = (long long)w << 16, H16 = (long long)h << 16, x, y;
+    if (mir) xx = ((long long)rw << 16) - xx;
+    if (rot == 1) { x = yy; y = H16 - xx; } else if (rot == 2) { x = W16 - xx; y = H16 - yy; } else if (rot == 3) { x = W16 - yy; y = xx; } else { x = xx; y = yy; }
+    *sx = (int)x; *sy = (int)y;
 }
-static void Scale(Src *s, DWORD *dst, int W, int H) {          // cover: кадр по центру заполняет W×H (под fcs); при уменьшении ×2 по 2×2 выборки
-    int w = s->w, h = s->h, ss = (w * 3 + 3) & ~3, cw = w, ch = h;
-    long long a = (long long)w * H, b2 = (long long)h * W;
-    if (a > b2) cw = (int)(b2 / H); else ch = (int)(a / W);
-    if (cw < 1) cw = 1; if (ch < 1) ch = 1;
-    int x0 = (w - cw) / 2, y0 = (h - ch) / 2, stx = (int)(((long long)cw << 16) / W), sty = (int)(((long long)ch << 16) / H);
-    int n = (stx >= 114688 || sty >= 114688) ? 2 : 1;
-    for (int Y = 0; Y < H; Y++) for (int X = 0; X < W; X++) {
-        int r = 0, g = 0, b = 0;
-        for (int j = 0; j < n; j++) {
-            int sy = (int)(((long long)y0 << 16) + ((long long)(2 * (Y * n + j) + 1) * sty) / (2 * n) - 32768);
-            for (int i = 0; i < n; i++) {
-                int sx = (int)(((long long)x0 << 16) + ((long long)(2 * (X * n + i) + 1) * stx) / (2 * n) - 32768);
-                Smp(s->buf, ss, w, h, s->top, sx, sy, &r, &g, &b);
+/* rotate -> mirror -> crop -> fit одним отображением координат из исходного кадра (без промежуточных копий). Под fcs.
+   cover: центр с обрезкой; contain: вписать, поля - альфа 0. Увеличение и уменьшение до 1.75× - билинейно; сильнее - среднее 4 ближайших точек. */
+static BOOL Scale(Src *s, DWORD *dst, int W, int H, const CamPrm *p) {
+    int w = s->w, h = s->h, ss = (w * 3 + 3) & ~3, rot = p->rot & 3, rw = (rot & 1) ? h : w, rh = (rot & 1) ? w : h, cr[4];
+    for (int i = 0; i < 4; i++) cr[i] = p->cropPct[i] ? (int)((long long)p->crop[i] * ((i & 1) ? rw : rh) / 100) : p->crop[i];       // top, right, bottom, left
+    if (cr[1] + cr[3] >= rw || cr[0] + cr[2] >= rh) {
+        static DWORD lg; if ((cr[0] | cr[1] | cr[2] | cr[3]) && GetTickCount() - lg > 5000) { lg = GetTickCount(); Log(L"cam src %s: crop larger than frame - ignored", s->key); }
+        cr[0] = cr[1] = cr[2] = cr[3] = 0;
+    }
+    int vw = rw - cr[1] - cr[3], vh = rh - cr[0] - cr[2];
+    long long sA = ((long long)vw << 16) / W, sB = ((long long)vh << 16) / H, su = p->fit ? (sA > sB ? sA : sB) : (sA < sB ? sA : sB);
+    if (su < 1) su = 1;
+    long long u0 = (((long long)vw << 16) - W * su) / 2, v0 = (((long long)vh << 16) - H * su) / 2, cl = (long long)cr[3] << 16, ct = (long long)cr[0] << 16;
+    int n = su >= 114688 ? 2 : 1, xa = 0, xb = W, ya = 0, yb = H; long long mg = n == 2 ? su / 4 : 0;       // область, где есть кадр (cover - всё; contain - без полей); у n=2 - с запасом на смещения точек (без проверок границ)
+    while (xa < W && u0 + xa * su + su / 2 < mg) xa++;
+    while (xb > xa && u0 + (xb - 1) * su + su / 2 >= ((long long)vw << 16) - mg) xb--;
+    while (ya < H && v0 + ya * su + su / 2 < mg) ya++;
+    while (yb > ya && v0 + (yb - 1) * su + su / 2 >= ((long long)vh << 16) - mg) yb--;
+    if (xa > 0 || xb < W || ya > 0 || yb < H) memset(dst, 0, (size_t)W * H * 4);
+    int ux = (int)(u0 + su / 2), vy = (int)(v0 + su / 2), a0x, a0y, a1x, a1y, a2x, a2y;
+    MapF(rot, p->mirror, w, h, rw, cl, ct, ux, vy, &a0x, &a0y);
+    MapF(rot, p->mirror, w, h, rw, cl, ct, ux + su, vy, &a1x, &a1y);
+    MapF(rot, p->mirror, w, h, rw, cl, ct, ux, vy + su, &a2x, &a2y);
+    int dxx = a1x - a0x, dxy = a1y - a0y, dyx = a2x - a0x, dyy = a2y - a0y;
+    int ox[4], oy[4];                                          // n=2: смещения 4 точек (±1/4 шага)
+    for (int k = 0; k < 4; k++) { int i = (k & 1) ? 1 : -1, j = (k & 2) ? 1 : -1; ox[k] = (i * dxx + j * dyx) / 4; oy[k] = (i * dxy + j * dyy) / 4; }
+    int mx = (w - 1) << 16, my = (h - 1) << 16, *ro = (int *)Alloc((size_t)h * sizeof(int));      // ro: смещение строки iy (с учётом top)
+    if (!ro) return FALSE;
+    for (int i = 0; i < h; i++) ro[i] = (s->top ? i : h - 1 - i) * ss;
+    for (int Y = ya; Y < yb; Y++) {
+        DWORD *d = dst + (size_t)Y * W;
+        long long bx = (long long)a0x + (long long)xa * dxx + (long long)Y * dyx, by = (long long)a0y + (long long)xa * dxy + (long long)Y * dyy;
+        int px = (int)bx, py = (int)by;
+        for (int X = xa; X < xb; X++, px += dxx, py += dxy) {
+            int bl, gr, rd;
+            if (n == 1) {
+                int sx = px - 32768, sy = py - 32768;
+                if (sx < 0) sx = 0; if (sx > mx) sx = mx; if (sy < 0) sy = 0; if (sy > my) sy = my;
+                int ix = sx >> 16, iy = sy >> 16, ix1 = ix + 1 < w ? ix + 1 : ix, iy1 = iy + 1 < h ? iy + 1 : iy, fx = (sx >> 8) & 255, fy = (sy >> 8) & 255, f0 = 256 - fx;
+                const BYTE *r0 = s->buf + ro[iy], *r1 = s->buf + ro[iy1];
+                const BYTE *a0 = r0 + ix * 3, *a1 = r0 + ix1 * 3, *c0 = r1 + ix * 3, *c1 = r1 + ix1 * 3;
+                bl = ((a0[0] * f0 + a1[0] * fx) * (256 - fy) + (c0[0] * f0 + c1[0] * fx) * fy) >> 16;
+                gr = ((a0[1] * f0 + a1[1] * fx) * (256 - fy) + (c0[1] * f0 + c1[1] * fx) * fy) >> 16;
+                rd = ((a0[2] * f0 + a1[2] * fx) * (256 - fy) + (c0[2] * f0 + c1[2] * fx) * fy) >> 16;
+            } else {
+                const BYTE *q0 = s->buf + ro[(py + oy[0]) >> 16] + ((px + ox[0]) >> 16) * 3, *q1 = s->buf + ro[(py + oy[1]) >> 16] + ((px + ox[1]) >> 16) * 3;
+                const BYTE *q2 = s->buf + ro[(py + oy[2]) >> 16] + ((px + ox[2]) >> 16) * 3, *q3 = s->buf + ro[(py + oy[3]) >> 16] + ((px + ox[3]) >> 16) * 3;
+                bl = (q0[0] + q1[0] + q2[0] + q3[0]) >> 2; gr = (q0[1] + q1[1] + q2[1] + q3[1]) >> 2; rd = (q0[2] + q1[2] + q2[2] + q3[2]) >> 2;
             }
+            d[X] = 0xFF000000 | ((DWORD)rd << 16) | ((DWORD)gr << 8) | (DWORD)bl;       // кадр RGB24 хранится как B,G,R
         }
-        if (n == 2) { r >>= 2; g >>= 2; b >>= 2; }
-        dst[(size_t)Y * W + X] = 0xFF000000 | ((DWORD)r << 16) | ((DWORD)g << 8) | (DWORD)b;
     }
+    Free(ro); return TRUE;
 }
-/* новый кадр -> dst (PARGB W×H, непрозрачный). Возврат: 1 - записан; 0 - кадр тот же (*frame); -1 - кадров нет / камера занята / застыла (заглушка) */
-static int Pull(int id, DWORD *dst, int W, int H, DWORD *frame) {
+/* новый кадр -> dst (PARGB W×H; непрозрачный, у contain поля 0). Возврат: 1 - записан; 0 - кадр тот же (*frame); -1 - кадров нет / камера занята / застыла (заглушка) */
+static int Pull(int id, DWORD *dst, int W, int H, DWORD *frame, const CamPrm *p) {
     if (id <= 0 || st != 2) return -1;
     Src *s = &sr[id - 1]; int r = -1;
     EnterCriticalSection(&s->fcs);
     if (s->buf && s->w > 0 && s->frame && (int)(GetTickCount() - s->lastT) < 2500) {
-        if (s->frame == *frame) r = 0; else { Scale(s, dst, W, H); *frame = s->frame; r = 1; }
+        if (s->frame == *frame) r = 0; else if (Scale(s, dst, W, H, p)) { *frame = s->frame; r = 1; }
     }
     LeaveCriticalSection(&s->fcs);
     return r;
@@ -7771,7 +7803,7 @@ static void OvFree(Ov *o) { if (o->cam) CamSrcNs::Rel(o->cam->src); Free(o->cam)
    Слои размера «с полями LW×LH» (рамка и тень выходят за изображение): sr (готовые тень + рамка, PARGB) и px (итог: sr, поверх img, × opacity).
    Точка привязки (x,y из ini) и cw/ch остаются у самого изображения W×H; слой рисуется со сдвигом -(pl,pt) (поля слева/сверху). Размер с полями и сдвиг даёт OvDim.
    Пересчёт - при смене размера «пресет × масштаб», параметров, и после OvLoad (CamInvalidate: файл маски или json могли измениться). */
-struct CamBuf { wchar_t stem[64], mfile[64]; int key[12]; int W, H, LW, LH, pl, pt; BYTE *mask; DWORD *img, *sr, *px, *ph; DWORD frame, lastT; BOOL live; };   // ph - заглушка (img до живого кадра); frame - номер последнего взятого кадра источника, live - в img живой кадр, lastT - когда (fps)
+struct CamBuf { wchar_t stem[64], mfile[64]; int key[13]; int W, H, LW, LH, pl, pt; BYTE *mask; DWORD *img, *sr, *px, *ph; DWORD frame, lastT; BOOL live; BYTE tab[256]; int tk[4]; BOOL adj; DWORD *wpx, lastDraw; OvCam sc; int src; volatile BOOL busy; DWORD *rot, *wrot; int ang, RW, RH, rdx, rdy; };   // rot/wrot - повёрнутый итог (при angle≠0, размер RW×RH окна, rdx/rdy - привязка в нём; двойная буферизация), wpx - рабочий итог (двойная буферизация с px), sc/src - снимок параметров для фонового потока, lastDraw - когда рисовали в последний раз, busy - поток обрабатывает слот (пересборка ждёт)   // tab/tk/adj - таблица adjust (яркость, контраст, гамма) и её параметры; ph - заглушка (img до живого кадра); frame - номер последнего взятого кадра источника, live - в img живой кадр, lastT - когда (fps)
 static CamBuf camBuf[8]; static CRITICAL_SECTION camCs; static volatile LONG camSt;
 static void CamLock(void) {
     if (InterlockedCompareExchange(&camSt, 1, 0) == 0) { InitializeCriticalSection(&camCs); camSt = 2; }
@@ -7803,8 +7835,28 @@ static void CamGeoGet(const OvCam *c, float s, CamGeo *g) {
     }
     g->LW = g->W + g->pl + g->pr; g->LH = g->H + g->pt + g->pb;
 }
-static void OvDim(Ov *o, float s, int *W, int *H, int *dx, int *dy) {         // размер оверлея на экране (камера - с полями под рамку и тень) и сдвиг точки привязки внутри него
-    if (o->cam) { CamGeo g; CamGeoGet(o->cam, s, &g); *W = g.LW; *H = g.LH; *dx = g.pl; *dy = g.pt; return; }
+static void CamSinCos(int deg, double *sn, double *cs) {                  // sin/cos целого угла -45..45 градусов без CRT: ряд Тейлора
+    double x = deg * 0.017453292519943295, x2 = x * x, t = x, s = 0, c = 0, u = 1;
+    for (int i = 1; i < 16; i += 2) { s += t; t *= -x2 / ((i + 1) * (i + 2)); }
+    for (int i = 0; i < 16; i += 2) { c += u; u *= -x2 / ((i + 1) * (i + 2)); }
+    *sn = s; *cs = c;
+}
+/* angle: изображение W×H поворачивается вокруг СВОЕГО центра, центр остаётся на месте (привязка x,y - левый верхний угол неповёрнутого изображения, т.е. центр = привязка + W/2, H/2).
+   Окно = bbox повёрнутого слоя с полями (+1 px запаса с каждой стороны на сглаживание и округление), dx/dy - привязка внутри окна: центр изображения в окне = dx + W/2, dy + H/2.
+   При angle 0 - прежние размер и сдвиг (LW×LH, pl, pt). */
+static void CamWin(const CamGeo *g, int angle, int *W, int *H, int *dx, int *dy) {
+    if (!angle) { *W = g->LW; *H = g->LH; *dx = g->pl; *dy = g->pt; return; }
+    double sn, cs; CamSinCos(angle, &sn, &cs);
+    double hw = g->W / 2.0, hh = g->H / 2.0, xs[2] = { -(hw + g->pl), hw + g->pr }, ys[2] = { -(hh + g->pt), hh + g->pb }, x0 = 1e9, x1 = -1e9, y0 = 1e9, y1 = -1e9;
+    for (int i = 0; i < 4; i++) {
+        double x = xs[i & 1], y = ys[i >> 1], rx = x * cs - y * sn, ry = x * sn + y * cs;
+        if (rx < x0) x0 = rx; if (rx > x1) x1 = rx; if (ry < y0) y0 = ry; if (ry > y1) y1 = ry;
+    }
+    int ex0 = (int)x0 - (x0 < 0 ? 1 : 0) - 1, ex1 = (int)x1 + (x1 > 0 ? 1 : 0) + 1, ey0 = (int)y0 - (y0 < 0 ? 1 : 0) - 1, ey1 = (int)y1 + (y1 > 0 ? 1 : 0) + 1;   // floor/ceil + запас
+    *W = ex1 - ex0; *H = ey1 - ey0; *dx = -ex0 - g->W / 2; *dy = -ey0 - g->H / 2;
+}
+static void OvDim(Ov *o, float s, int *W, int *H, int *dx, int *dy) {         // размер оверлея на экране (камера - с полями под рамку и тень, и под наклон angle) и сдвиг точки привязки внутри него
+    if (o->cam) { CamGeo g; CamGeoGet(o->cam, s, &g); CamWin(&g, o->cam->angle, W, H, dx, dy); return; }
     *W = (int)(o->cw * s + 0.5f); *H = (int)(o->ch * s + 0.5f); *dx = *dy = 0;
 }
 static void CamShapePath(GpPath *p, int shape, int W, int H, int r) {   // контур формы (rect / round / circle - эллипс по W×H)
@@ -7965,19 +8017,19 @@ static void CamFx(CamBuf *b, const CamGeo *G, const OvCam *c) {          // sr: 
     }
     Free(a); Free(ring); Free(s0); Free(s1);
 }
-static void CamCompose(CamBuf *b, int opacity) {                         // px = sr, поверх img (кадр × маска), всё × opacity
+static void CamCompose(CamBuf *b, DWORD *px, int opacity) {               // px = sr, поверх img (кадр × маска), всё × opacity
     int W = b->W, H = b->H, LW = b->LW, LH = b->LH; SIZE_T n = (SIZE_T)LW * LH;
-    if (b->sr) memcpy(b->px, b->sr, n * 4); else memset(b->px, 0, n * 4);
+    if (b->sr) memcpy(px, b->sr, n * 4); else memset(px, 0, n * 4);
     for (int y = 0; y < H; y++) {
-        DWORD *d = b->px + (SIZE_T)(y + b->pt) * LW + b->pl; const DWORD *s = b->img + (SIZE_T)y * W;
+        DWORD *d = px + (SIZE_T)(y + b->pt) * LW + b->pl; const DWORD *s = b->img + (SIZE_T)y * W;
         for (int x = 0; x < W; x++) if (s[x]) d[x] = PxOver(s[x], d[x]);
     }
     if (opacity < 100) {
         DWORD o = (DWORD)opacity * 255 / 100;
         for (SIZE_T i = 0; i < n; i++) {
-            DWORD p = b->px[i]; if (!p) continue; DWORD r = 0;
+            DWORD p = px[i]; if (!p) continue; DWORD r = 0;
             for (int sh = 0; sh < 32; sh += 8) { DWORD x = ((p >> sh) & 255) * o + 128; r |= ((x + (x >> 8)) >> 8) << sh; }
-            b->px[i] = r;
+            px[i] = r;
         }
     }
 }
@@ -7988,13 +8040,94 @@ static void CamMulMask(DWORD *img, const BYTE *mask, SIZE_T n) {          // img
         img[i] = r;
     }
 }
-static void CamBuild(CamBuf *b, Ov *o, const CamGeo *G) {                 // маска (файл или shape) + заглушка (серый × маска, по центру логотип DK) + тень/рамка + итог
+static double CamLn(double x) {                                          // ln для x>0 без CRT
+    int k = 0; while (x < 0.5) { x *= 2; k--; } while (x > 1.0) { x *= 0.5; k++; }
+    double y = (x - 1) / (x + 1), y2 = y * y, t = y, s = 0; for (int i = 1; i < 24; i += 2) { s += t / i; t *= y2; }
+    return 2 * s + k * 0.6931471805599453;
+}
+static double CamExp(double t) {                                          // exp без CRT
+    int n = (int)(t / 0.6931471805599453 + (t < 0 ? -0.5 : 0.5)); double r = t - n * 0.6931471805599453, s = 1, term = 1;
+    for (int i = 1; i < 14; i++) { term *= r / i; s += term; }
+    while (n > 0) { s *= 2; n--; } while (n < 0) { s *= 0.5; n++; }
+    return s;
+}
+static void CamAdjTab(CamBuf *b, const OvCam *c) {                        // таблица на канал: гамма -> контраст -> яркость; пересчёт только при смене параметров
+    int k[4] = { c->bri, c->con, c->sat, c->gam };
+    if (!memcmp(b->tk, k, sizeof k)) return;
+    memcpy(b->tk, k, sizeof k); b->adj = c->bri || c->con || c->sat || c->gam != 100;
+    double ge = 100.0 / c->gam, f = c->con >= 0 ? 1.0 + c->con / 50.0 : (100 + c->con) / 100.0;
+    for (int i = 0; i < 256; i++) {
+        double v = i / 255.0;
+        if (c->gam != 100) v = i ? CamExp(CamLn(v) * ge) : 0;
+        v = v * 255.0; v = (v - 128.0) * f + 128.0 + c->bri * 2.55;
+        int r = (int)(v + 0.5); b->tab[i] = (BYTE)(r < 0 ? 0 : r > 255 ? 255 : r);
+    }
+}
+static void CamAdjust(CamBuf *b, const OvCam *c, DWORD *img, SIZE_T n) {  // img: PARGB, непрозрачные пиксели (поля contain с альфой 0 не трогаем)
+    int sf = (100 + c->sat) * 256 / 100;
+    for (SIZE_T i = 0; i < n; i++) {
+        DWORD p = img[i]; if ((p >> 24) != 255) continue;
+        int r = b->tab[(p >> 16) & 255], g = b->tab[(p >> 8) & 255], bl = b->tab[p & 255];
+        if (c->sat) {
+            int L = (77 * r + 150 * g + 29 * bl) >> 8;
+            r = L + (((r - L) * sf) >> 8); g = L + (((g - L) * sf) >> 8); bl = L + (((bl - L) * sf) >> 8);
+            if (r < 0) r = 0; if (r > 255) r = 255; if (g < 0) g = 0; if (g > 255) g = 255; if (bl < 0) bl = 0; if (bl > 255) bl = 255;
+        }
+        img[i] = 0xFF000000 | ((DWORD)r << 16) | ((DWORD)g << 8) | (DWORD)bl;
+    }
+}
+static void CamChroma(const OvCam *c, DWORD *img, SIZE_T n) {              // хромакей: расстояние в CbCr до цвета ключа; внутри tolerance - прозрачно, дальше мягкий край soft; альфа premultiplied
+    int kr = (c->chKey >> 16) & 255, kg = (c->chKey >> 8) & 255, kb = c->chKey & 255;
+    int kcb = (-43 * kr - 85 * kg + 128 * kb) >> 8, kcr = (128 * kr - 107 * kg - 21 * kb) >> 8;
+    int T = c->chTol * 181 / 100, S = c->chSoft * 181 / 100, T2 = T * T, B = T + S, B2 = B * B;
+    for (SIZE_T i = 0; i < n; i++) {
+        DWORD p = img[i]; if ((p >> 24) != 255) continue;
+        int r = (p >> 16) & 255, g = (p >> 8) & 255, bl = p & 255;
+        int dcb = ((-43 * r - 85 * g + 128 * bl) >> 8) - kcb, dcr = ((128 * r - 107 * g - 21 * bl) >> 8) - kcr, d2 = dcb * dcb + dcr * dcr;
+        if (d2 <= T2) img[i] = 0;
+        else if (S > 0 && d2 < B2) {
+            int d = 0; for (int bit = 256; bit; bit >>= 1) if ((d + bit) * (d + bit) <= d2) d += bit;
+            DWORD a = (DWORD)((d - T) * 255 / S); if (a > 255) a = 255;
+            img[i] = (a << 24) | (((r * a + 127) / 255) << 16) | (((g * a + 127) / 255) << 8) | ((bl * a + 127) / 255);
+        }
+    }
+}
+static void CamRotate(const CamBuf *b, const DWORD *src, DWORD *dst) {                      // px (LW×LH с полями) -> dst (RW×RH) с наклоном b->ang вокруг центра изображения; билинейно, вне слоя - прозрачно (края сглаживаются сами)
+    double sn, cs; CamSinCos(b->ang, &sn, &cs); int LW = b->LW, LH = b->LH, RW = b->RW, RH = b->RH;
+    long dux = (long)(cs * 65536 + (cs < 0 ? -0.5 : 0.5)), dvx = (long)(-sn * 65536 + (-sn < 0 ? -0.5 : 0.5));
+    double cx = b->rdx + b->W / 2.0, cy = b->rdy + b->H / 2.0, scx = b->pl + b->W / 2.0, scy = b->pt + b->H / 2.0;
+    for (int y = 0; y < RH; y++) {
+        double vx = 0.5 - cx, vy = y + 0.5 - cy;
+        long u, v;
+        u = (long)((scx + vx * cs + vy * sn - 0.5 + 4096) * 65536); v = (long)((scy - vx * sn + vy * cs - 0.5 + 4096) * 65536);   // +4096: чтобы >>16 не давал отрицательных (сдвиг убираем ниже)
+        DWORD *d = dst + (SIZE_T)y * RW;
+        for (int x = 0; x < RW; x++, u += dux, v += dvx) {
+            int iu = (int)(u >> 16) - 4096, iv = (int)(v >> 16) - 4096; DWORD fx = (u >> 8) & 255, fy = (v >> 8) & 255;
+            if (iu < -1 || iv < -1 || iu >= LW || iv >= LH) { d[x] = 0; continue; }
+            DWORD p00 = 0, p10 = 0, p01 = 0, p11 = 0;
+            if (iu >= 0 && iv >= 0 && iu + 1 < LW && iv + 1 < LH) { const DWORD *r = src + (SIZE_T)iv * LW + iu; p00 = r[0]; p10 = r[1]; p01 = r[LW]; p11 = r[LW + 1]; }
+            else {
+                if (iv >= 0 && iv < LH) { if (iu >= 0) p00 = src[(SIZE_T)iv * LW + iu]; if (iu + 1 < LW) p10 = src[(SIZE_T)iv * LW + iu + 1]; }
+                if (iv + 1 >= 0 && iv + 1 < LH) { if (iu >= 0) p01 = src[(SIZE_T)(iv + 1) * LW + iu]; if (iu + 1 < LW) p11 = src[(SIZE_T)(iv + 1) * LW + iu + 1]; }
+            }
+            DWORD a0 = ((p00 & 0xFF00FF) * (256 - fx) + (p10 & 0xFF00FF) * fx) >> 8 & 0xFF00FF, a1 = ((p01 & 0xFF00FF) * (256 - fx) + (p11 & 0xFF00FF) * fx) >> 8 & 0xFF00FF;
+            DWORD b0 = (((p00 >> 8) & 0xFF00FF) * (256 - fx) + ((p10 >> 8) & 0xFF00FF) * fx) >> 8 & 0xFF00FF, b1 = (((p01 >> 8) & 0xFF00FF) * (256 - fx) + ((p11 >> 8) & 0xFF00FF) * fx) >> 8 & 0xFF00FF;
+            DWORD ra = ((a0 * (256 - fy) + a1 * fy) >> 8) & 0xFF00FF, rb = ((b0 * (256 - fy) + b1 * fy) >> 8) & 0xFF00FF;
+            d[x] = ra | (rb << 8);
+        }
+    }
+}
+static void CamBuild(CamBuf *b, Ov *o, const CamGeo *G) {               // маска (файл или shape) + заглушка (серый × маска, по центру логотип DK) + тень/рамка + итог
     OvCam *c = o->cam; int W = G->W, H = G->H, LW = G->LW, LH = G->LH; SIZE_T n = (SIZE_T)W * H;
-    Free(b->mask); Free(b->img); Free(b->sr); Free(b->px); Free(b->ph); b->mask = NULL; b->img = b->sr = b->px = b->ph = NULL; b->frame = b->lastT = 0; b->live = FALSE;
+    Free(b->mask); Free(b->img); Free(b->sr); Free(b->px); Free(b->wpx); Free(b->ph); Free(b->rot); Free(b->wrot); b->mask = NULL; b->img = b->sr = b->px = b->wpx = b->ph = b->rot = b->wrot = NULL; b->frame = b->lastT = 0; b->live = FALSE; b->ang = 0;
     b->W = W; b->H = H; b->LW = LW; b->LH = LH; b->pl = G->pl; b->pt = G->pt; b->key[0] = 0;
-    b->mask = (BYTE *)Alloc(n); b->img = (DWORD *)Alloc(n * 4); b->px = (DWORD *)Alloc((SIZE_T)LW * LH * 4);
+    b->mask = (BYTE *)Alloc(n); b->img = (DWORD *)Alloc(n * 4); b->px = (DWORD *)Alloc((SIZE_T)LW * LH * 4); b->wpx = (DWORD *)Alloc((SIZE_T)LW * LH * 4);
     if (G->bw || G->sh) b->sr = (DWORD *)Alloc((SIZE_T)LW * LH * 4);
-    if (!b->mask || !b->img || !b->px || ((G->bw || G->sh) && !b->sr)) { Free(b->mask); Free(b->img); Free(b->sr); Free(b->px); b->mask = NULL; b->img = b->sr = b->px = NULL; return; }
+    if (c->angle) {                                                      // наклон: окно по повёрнутому слою, итог поворачивается в rot (при сбое - без наклона)
+        CamWin(G, c->angle, &b->RW, &b->RH, &b->rdx, &b->rdy); b->rot = (DWORD *)Alloc((SIZE_T)b->RW * b->RH * 4); b->wrot = (DWORD *)Alloc((SIZE_T)b->RW * b->RH * 4);
+        if (b->rot && b->wrot) b->ang = c->angle; else { Free(b->rot); Free(b->wrot); b->rot = b->wrot = NULL; }
+    }
+    if (!b->mask || !b->img || !b->px || !b->wpx || ((G->bw || G->sh) && !b->sr)) { Free(b->mask); Free(b->img); Free(b->sr); Free(b->px); Free(b->wpx); b->mask = NULL; b->img = b->sr = b->px = b->wpx = NULL; return; }
     BOOL fromFile = CamMaskFile(o, W, H, b->img);
     GpBitmap *bm = NULL; GpGraphics *g = NULL; GdipCreateBitmapFromScan0(W, H, W * 4, PixelFormat32bppPARGB, (BYTE *)b->img, &bm);
     if (bm) GdipGetImageGraphicsContext((GpImage *)bm, &g);
@@ -8016,33 +8149,77 @@ static void CamBuild(CamBuf *b, Ov *o, const CamGeo *G) {                 // м�
     CamMulMask(b->img, b->mask, n);
     b->ph = (DWORD *)Alloc(n * 4); if (b->ph) memcpy(b->ph, b->img, n * 4);
     if (b->sr) CamFx(b, G, c);
-    CamCompose(b, c->opacity);
+    CamCompose(b, b->px, c->opacity); if (b->ang) CamRotate(b, b->px, b->rot);
 }
+static volatile LONG camWkStopF; static HANDLE camWkTh;
+static DWORD WINAPI CamWorker(LPVOID) {                                    // фоновая обработка кадров: Pull -> adjust -> chroma -> маска -> compose в wpx, затем под коротким замком px<->wpx
+    while (!camWkStopF) {
+        for (int i = 0; i < 8 && !camWkStopF; i++) {
+            CamBuf *b = &camBuf[i]; OvCam lc; int src = 0, W = 0, H = 0; DWORD now = GetTickCount(); BOOL go;
+            CamLock();
+            go = b->px && b->wpx && b->src && b->lastDraw && (int)(now - b->lastDraw) < 1500 && (!b->sc.fps || (int)(now - b->lastT) >= 1000 / b->sc.fps);
+            if (go) { lc = b->sc; src = b->src; W = b->W; H = b->H; b->busy = TRUE; }
+            LeaveCriticalSection(&camCs);
+            if (!go) continue;
+            CamPrm pm; pm.rot = lc.rotate / 90; pm.mirror = lc.mirror; pm.fit = lc.fit;
+            for (int k = 0; k < 4; k++) { pm.crop[k] = lc.crop[k]; pm.cropPct[k] = lc.cropPct[k]; }
+            SIZE_T n = (SIZE_T)W * H; BOOL pub = FALSE, live = b->live;
+#ifdef DKDEBUG
+            LARGE_INTEGER t0, t1, fq; QueryPerformanceCounter(&t0);
+#endif
+            int r = CamSrcNs::Pull(src, b->img, W, H, &b->frame, &pm);   // rotate -> mirror -> crop -> fit одним проходом
+            if (r > 0) {
+                CamAdjTab(b, &lc); if (b->adj) CamAdjust(b, &lc, b->img, n); if (lc.chKey >= 0) CamChroma(&lc, b->img, n);
+                CamMulMask(b->img, b->mask, n); CamCompose(b, b->wpx, lc.opacity); pub = TRUE; live = TRUE;
+            } else if (r < 0 && live) {                                  // камера пропала / застыла - заглушка
+                if (b->ph) memcpy(b->img, b->ph, n * 4);
+                CamCompose(b, b->wpx, lc.opacity); pub = TRUE; live = FALSE; b->frame = 0;
+            }
+            if (pub && b->ang) CamRotate(b, b->wpx, b->wrot);                 // повернуть свежий итог (wpx) в wrot; px/rot читает CamDraw
+#ifdef DKDEBUG
+            if (pub) { static LONGLONG aT, aM; static int aN; QueryPerformanceCounter(&t1); QueryPerformanceFrequency(&fq); LONGLONG us = (t1.QuadPart - t0.QuadPart) * 1000000 / fq.QuadPart; aT += us; if (us > aM) aM = us; if (++aN == 120) { Log(L"cam worker %dx%d: %d us per frame (max %d)", W, H, (int)(aT / aN), (int)aM); aT = aM = 0; aN = 0; } }
+#endif
+            CamLock();
+            if (pub) { DWORD *t = b->px; b->px = b->wpx; b->wpx = t; t = b->rot; b->rot = b->wrot; b->wrot = t; b->live = live; b->lastT = GetTickCount(); }
+            b->busy = FALSE;
+            LeaveCriticalSection(&camCs);
+        }
+        WaitForSingleObject(CamSrcNs::fev, 40);
+    }
+    return 0;
+}
+static void CamWkStart(void) { if (!camWkTh) { camWkStopF = 0; camWkTh = CreateThread(NULL, 0, CamWorker, NULL, 0, NULL); } }     // под CamLock
+static void CamWkStop(void) { if (camWkTh) { camWkStopF = 1; SetEvent(CamSrcNs::fev); WaitForSingleObject(camWkTh, 10000); CloseHandle(camWkTh); camWkTh = NULL; } }
 static void CamDraw(GpGraphics *g, Ov *o, float ox, float oy, float s) {  // ox, oy - точка привязки (левый верхний угол самого изображения, не полей)
     OvCam *c = o->cam; CamGeo G; CamGeoGet(c, s, &G);
     if (G.W < 1 || G.H < 1 || G.LW > 4096 || G.LH > 4096) return;
-    int key[12] = { G.W, G.H, c->shape, G.r, G.bw, c->bcol, c->bop, G.sh, c->shOp, G.sx, G.sy, c->opacity };
+#ifdef DKDEBUG
+    LARGE_INTEGER d0; QueryPerformanceCounter(&d0);
+#endif
+    int key[13] = { G.W, G.H, c->shape, G.r, G.bw, c->bcol, c->bop, G.sh, c->shOp, G.sx, G.sy, c->opacity, c->angle };
     CamLock();
     CamBuf *b = NULL, *old = &camBuf[0];
     for (int i = 0; i < 8 && !b; i++) if (!lstrcmpiW(camBuf[i].stem, o->pr->stem)) b = &camBuf[i];
     if (!b) { for (int i = 0; i < 8; i++) if (!camBuf[i].px) { old = &camBuf[i]; break; } b = old; lstrcpynW(b->stem, o->pr->stem, 64); b->key[0] = 0; }   // нет слота - занять первый (не больше 6 камер, NOVL)
-    if (!b->px || memcmp(b->key, key, sizeof key) || lstrcmpW(b->mfile, c->mask)) {
-        CamBuild(b, o, &G); memcpy(b->key, key, sizeof key); lstrcpynW(b->mfile, c->mask, 64);
+    for (;;) {                                                           // пересборка статических слоёв (смена размера/параметров; в записи не бывает) - синхронно, но не во время обработки кадра в фоне
+        if (b->px && !memcmp(b->key, key, sizeof key) && !lstrcmpW(b->mfile, c->mask)) break;
+        if (!b->busy) { CamBuild(b, o, &G); memcpy(b->key, key, sizeof key); lstrcpynW(b->mfile, c->mask, 64); break; }
+        LeaveCriticalSection(&camCs); Sleep(1); CamLock();
     }
-    if (b->px && c->src && (!c->fps || (int)(GetTickCount() - b->lastT) >= 1000 / c->fps)) {       // живой кадр: только при новом номере (и не чаще fps); пока кадров нет - остаётся заглушка
-        int r = CamSrcNs::Pull(c->src, b->img, G.W, G.H, &b->frame);       // cover без обработки (этап 5 добавит rotate/mirror/crop/adjust/chroma)
-        if (r > 0) { CamMulMask(b->img, b->mask, (SIZE_T)G.W * G.H); b->live = TRUE; b->lastT = GetTickCount(); CamCompose(b, c->opacity); }
-        else if (r < 0 && b->live) { if (b->ph) memcpy(b->img, b->ph, (SIZE_T)G.W * G.H * 4); b->live = FALSE; b->frame = 0; CamCompose(b, c->opacity); }     // камера пропала / застыла - заглушка
-    }
+    if (b->px && c->src) { b->sc = *c; b->src = c->src; b->lastDraw = GetTickCount() | 1; CamWkStart(); }     // снимок параметров для фонового потока; сам кадр готовит он
     if (b->px) {
-        GpBitmap *bm = NULL; GdipCreateBitmapFromScan0(b->LW, b->LH, b->LW * 4, PixelFormat32bppPARGB, (BYTE *)b->px, &bm);
+        GpBitmap *bm = NULL; int dw = b->ang ? b->RW : b->LW, dh = b->ang ? b->RH : b->LH, ddx = b->ang ? b->rdx : b->pl, ddy = b->ang ? b->rdy : b->pt;      // с наклоном - готовый повёрнутый слой rot
+        GdipCreateBitmapFromScan0(dw, dh, dw * 4, PixelFormat32bppPARGB, (BYTE *)(b->ang ? b->rot : b->px), &bm);
         if (bm) {
             GdipSetInterpolationMode(g, InterpolationModeNearestNeighbor); GdipSetPixelOffsetMode(g, PixelOffsetModeHalf);
-            GdipDrawImageRectRectI(g, (GpImage *)bm, (int)ox - b->pl, (int)oy - b->pt, b->LW, b->LH, 0, 0, b->LW, b->LH, UnitPixel, NULL, NULL, NULL);
+            GdipDrawImageRectRectI(g, (GpImage *)bm, (int)ox - ddx, (int)oy - ddy, dw, dh, 0, 0, dw, dh, UnitPixel, NULL, NULL, NULL);
             GdipFlush(g, FlushIntentionSync); GdipDisposeImage((GpImage *)bm);          // пока буфер под замком
         }
     }
     LeaveCriticalSection(&camCs);
+#ifdef DKDEBUG
+    { static LONGLONG aT, aM; static int aN; LARGE_INTEGER d1, fq; QueryPerformanceCounter(&d1); QueryPerformanceFrequency(&fq); LONGLONG us = (d1.QuadPart - d0.QuadPart) * 1000000 / fq.QuadPart; aT += us; if (us > aM) aM = us; if (++aN == 300) { Log(L"cam draw %dx%d: %d us avg (max %d)", G.W, G.H, (int)(aT / aN), (int)aM); aT = aM = 0; aN = 0; } }
+#endif
 }
 // Отрисовка пресета в точку (ox, oy) с масштабом s. Нажатая версия спрайта лежит в атласе на 2 px ниже обычной.
 static void DrawOv(GpGraphics *g, Ov *o, float ox, float oy, float s, int fl) {   // fl: 1 - не показывать клавиши (поле пароля), 2 - показать всё нажатым (настройка)
@@ -13732,7 +13909,7 @@ static LRESULT CALLBACK MainProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         return TRUE;
     case WM_QUERYENDSESSION: return TRUE;
     case WM_ENDSESSION: if (w) { for (int i = 0; i < g_nhid; i++) if (IsWindow(g_hid[i])) ShowWindow(g_hid[i], SW_SHOW); } return 0;
-    case WM_DESTROY: GuardStop(); CalClose(); if (RecNs::hw) DestroyWindow(RecNs::hw); VolNs::Stop(); DupNs::Stop(); PhoneNs::Stop(); CamRecNs::Stop(); CamSrcNs::Stop(); PostQuitMessage(0); return 0;     // запись корректно дописывается
+    case WM_DESTROY: GuardStop(); CalClose(); if (RecNs::hw) DestroyWindow(RecNs::hw); VolNs::Stop(); DupNs::Stop(); PhoneNs::Stop(); CamRecNs::Stop(); RecNs::CamWkStop(); CamSrcNs::Stop(); PostQuitMessage(0); return 0;     // запись корректно дописывается
     }
     if (m == g_msgTaskbar && m) { TrayAdd(); return 0; }
     return DefWindowProcW(h, m, w, l);
