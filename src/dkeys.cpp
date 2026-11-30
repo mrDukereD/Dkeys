@@ -8,6 +8,9 @@
 #include <winsock2.h>
 #include <windows.h>
 #include <iphlpapi.h>
+#include <bcrypt.h>
+#include <ws2tcpip.h>
+#include <ws2ipdef.h>
 #include <tlhelp32.h>
 #include <objbase.h>
 #include <shellapi.h>
@@ -30,6 +33,8 @@
 #include <propidl.h>
 #include <exdisp.h>
 #include <shldisp.h>
+#include <wincodec.h>                                    // маска SVG оверлея камеры: WIC + Direct2D (d2d1.dll грузится динамически, только когда нужна svg-маска)
+#include <d2d1_3.h>
 DEFINE_GUID(CLSID_MMDeviceEnumerator, 0xBCDE0395, 0xE52F, 0x467C, 0x8E, 0x3D, 0xC4, 0x57, 0x92, 0x91, 0x69, 0x2E);
 DEFINE_GUID(IID_IMMDeviceEnumerator, 0xA95664D2, 0x9614, 0x4F35, 0xA7, 0x46, 0xDE, 0x8D, 0xB6, 0x36, 0x17, 0xE6);
 DEFINE_GUID(IID_IAudioMeterInformation, 0xC02216F6, 0x8C67, 0x4B5B, 0x9D, 0x00, 0xD0, 0x08, 0xE7, 0x3E, 0x00, 0x64);
@@ -46,6 +51,7 @@ DEFINE_GUID(IID_IAudioCaptureClient, 0xC8ADBD64, 0xE71E, 0x48A0, 0xA4, 0xDE, 0x1
 #include "..\vcam\vcamshm.h"
 #pragma comment(lib, "mfplay.lib")
 #pragma comment(lib, "ws2_32.lib")
+#pragma comment(lib, "bcrypt.lib")
 
 #pragma comment(lib, "kernel32.lib")
 #pragma comment(lib, "user32.lib")
@@ -168,8 +174,8 @@ static volatile LONG g_vOn; static int g_vLim = 50, g_vCeil, g_vBoost; static wc
 static void VolToggle(void); static void VolOpen(void); static void VolSync(void);
 static volatile LONG g_dOn; static wchar_t g_dSrc[80], g_dDst[80]; static int g_dLat = 20; static void DupSync(void), DupToggle(void), MacroToggle(DWORD mods);      // дублирование звука: вкл, источник (пусто - по умолчанию), приёмник
 // камера телефона ([Phone]): поток H.264 с телефона -> общая память -> dkvcam.dll («DKeys Camera»). Ini разбирается в g_phc, в рабочие переменные - PhCommit.
-struct PhCfg { LONG on, vert, cam; int port; wchar_t adb[260], serial[64]; };
-static PhCfg g_phc; static volatile LONG g_phVert; static int g_phPort = 28700; static wchar_t g_phAdb[260], g_phSerial[64]; static void PhSync(void), PhVertToggle(void), PhMenuFill(HMENU m), PhMenuCmd(int c);
+struct PhCfg { LONG on, vert, cam, mode; int port; wchar_t adb[260], serial[64], host[64], pin[16]; };   // mode: 0 USB (adb), 1 Wi-Fi, 2 авто (сначала USB)
+static PhCfg g_phc; static volatile LONG g_phVert, g_phMode; static int g_phPort = 28700; static wchar_t g_phAdb[260], g_phSerial[64], g_phHost[64], g_phPin[16]; static void PhSync(void), PhVertToggle(void), PhMenuFill(HMENU m), PhMenuCmd(int c);
 static volatile BYTE g_ioKey[65536], g_ioMouse[8]; static volatile DWORD g_ioHit[65536], g_ioMHit[8], g_ioMUp[8]; static volatile DWORD g_ioWheelT; static volatile int g_ioWheelD;   // состояние ввода для оверлея (из хуков)
 static OvCfg *OvCfgGet(const wchar_t *stem, BOOL create) {
     for (int i = 0; i < g_novc; i++) if (!lstrcmpiW(g_ovc[i].stem, stem)) return &g_ovc[i];
@@ -274,7 +280,16 @@ X(L_PH_CAM, "phone.camsize", L"Камера: %dx%d") \
 X(L_PH_ST0, "phone.st_nocam", L"Камера DKeys не создана") \
 X(L_PH_ST1, "phone.st_idle", L"Камеру не открыли") \
 X(L_PH_ST2, "phone.st_wait", L"Ждём телефон…") \
-X(L_PH_ST3, "phone.st_on", L"Подключено: %dx%d, %d fps") \
+X(L_PH_ST3, "phone.st_on2", L"Подключено (%s): %dx%d, %d fps") \
+X(L_PH_STPIN, "phone.st_badpin", L"Неверный PIN (или Wi-Fi телефона заблокирован на минуту)") \
+X(L_PH_MUSB, "phone.m_usb", L"Подключение: USB") \
+X(L_PH_MWIFI, "phone.m_wifi", L"Подключение: Wi-Fi") \
+X(L_PH_MAUTO, "phone.m_auto", L"Подключение: авто (USB, иначе Wi-Fi)") \
+X(L_PH_FIND, "phone.find", L"Найти телефон по Wi-Fi…") \
+X(L_PH_PIN, "phone.pin", L"PIN…") \
+X(L_PH_PINT, "phone.pin_title", L"PIN телефона (из приложения WebCam, 6 цифр)") \
+X(L_PH_NOFIND, "phone.nofind", L"Телефон по Wi-Fi не найден: включите Wi-Fi в приложении WebCam и запустите трансляцию") \
+X(L_PH_FOUND, "phone.found", L"Телефон: %s (%s)") \
 X(L_PH_STREG, "phone.st_noreg", L"Камера не зарегистрирована") \
 X(L_PH_STERR, "phone.st_err", L"Камера не создана (ошибка 0x%08X)") \
 X(L_PH_STWIN, "phone.st_nowin", L"Камера недоступна (нужна Windows 11)") \
@@ -396,6 +411,7 @@ X(L_REC_OV_CFG, "rec.ov_cfgall", L"Настроить положение и ра
 X(L_REC_OV_SHOW, "rec.ov_show", L"Показывать на экране") \
 X(L_REC_OV_NOSEL, "rec.ov_nosel", L"Нет включённых оверлеев - выберите режим «На видео» или «Отдельным файлом»") \
 X(L_REC_OV_TAG, "rec.ov_tag", L"файл") \
+X(L_REC_OV_CAM, "rec.ov_cam", L" [камера]") \
 X(L_REC_OV_PWD, "rec.ov_pwd", L"Не показывать клавиши в полях пароля") \
 X(L_REC_OV_DIR, "rec.ov_dir", L"Папка overlays") \
 X(L_REC_OV_NONE, "rec.ov_none", L"Пресетов нет (папка overlays)") \
@@ -1408,6 +1424,12 @@ PowerShell=powershell.exe
 ;Adb=adb.exe
 ; Serial: серийный номер устройства (adb devices), нужен, если подключено несколько; пусто - единственное
 ;Serial=
+; Mode: как подключаться к телефону: usb (adb, по умолчанию) | wifi | auto (сначала USB, нет телефона по USB - Wi-Fi). Меню «Камера телефона»
+;Mode=usb
+; Host: IP телефона для Wi-Fi (в приложении WebCam включите Wi-Fi: там IP и PIN); пусто - искать телефон в сети (UDP-широковещание, порт 28702)
+;Host=
+; Pin: PIN из приложения WebCam (6 цифр) для подключения по Wi-Fi. Хранится здесь открытым текстом (файл локальный); видео по Wi-Fi не шифруется
+;Pin=
 )INI";
 
 /* ---------- hotkey/config parsing ---------- */
@@ -1621,6 +1643,9 @@ static void PhCommit(void) {
     if (g_phPort != g_phc.port) g_phPort = g_phc.port;
     if (lstrcmpW(g_phAdb, g_phc.adb)) lstrcpynW(g_phAdb, g_phc.adb, 260);
     if (lstrcmpW(g_phSerial, g_phc.serial)) lstrcpynW(g_phSerial, g_phc.serial, 64);
+    if (lstrcmpW(g_phHost, g_phc.host)) lstrcpynW(g_phHost, g_phc.host, 64);
+    if (lstrcmpW(g_phPin, g_phc.pin)) lstrcpynW(g_phPin, g_phc.pin, 16);
+    InterlockedExchange(&g_phMode, g_phc.mode);
     InterlockedExchange(&g_phVert, g_phc.vert); InterlockedExchange(&g_phOnNow, g_phc.on); InterlockedExchange(&g_phCamNow, g_phc.cam);
     PhSync();
 }
@@ -2058,6 +2083,9 @@ static void CfgCb(const wchar_t *s, const wchar_t *k, const wchar_t *v) {
         else if (!lstrcmpiW(k, L"Port")) g_phc.port = Clamp(ToInt(v), 1, 65535);
         else if (!lstrcmpiW(k, L"Adb")) { if (*v) lstrcpynW(g_phc.adb, v, 260); }
         else if (!lstrcmpiW(k, L"Serial")) lstrcpynW(g_phc.serial, v, 64);
+        else if (!lstrcmpiW(k, L"Mode")) g_phc.mode = !lstrcmpiW(v, L"wifi") ? 1 : !lstrcmpiW(v, L"auto") ? 2 : 0;
+        else if (!lstrcmpiW(k, L"Host")) lstrcpynW(g_phc.host, v, 64);
+        else if (!lstrcmpiW(k, L"Pin")) lstrcpynW(g_phc.pin, v, 16);
     } else if (!lstrcmpiW(s, L"Timer")) {
         if (!lstrcmpiW(k, L"FontColor")) g_tmFg = HexRgb(v);
         else if (!lstrcmpiW(k, L"BgColor")) g_tmBg = HexRgb(v);
@@ -5050,6 +5078,9 @@ static ISampleGrabber *g_sg; static IBaseFilter *g_sgf; static int g_sgW, g_sgH;
 static wchar_t g_camBusy[80];                          // камера (ключ), которую держит окно превью
 static CRITICAL_SECTION g_pvCs; static HANDLE g_pvEv; static volatile LONG g_pvWant; static BYTE *g_pvBuf; static long g_pvCap, g_pvLen;
 static void CamRecYield(const wchar_t *name);
+static volatile LONG g_srcSub;                          // >0: источник кадров оверлея камеры подписан на граф окна (CamSrcNs); FrameCb отдаёт ему каждый кадр
+static void CamSrcFeed(const BYTE *b, long n, int w, int h, BOOL top);
+static void CamSrcYield(const wchar_t *key);
 /* Поворот кадра RGB24 (строки по 4 байта) на rot*90° по часовой, без потерь: перестановка пикселей плитками 32x32.
    src - кадр w x h (top: строки сверху вниз, иначе снизу вверх, как у DIB); dst - всегда сверху вниз, размер (rot нечётный: h x w), строки по 4 байта.
    Годится и окну вебкамеры, и регистратору (и будущему оверлею камеры). */
@@ -5076,6 +5107,7 @@ struct FrameCb : public ISampleGrabberCB {
     STDMETHODIMP_(ULONG) Release() { return 1; }
     STDMETHODIMP SampleCB(double, IMediaSample *) { return S_OK; }
     STDMETHODIMP BufferCB(double, BYTE *b, long n) {
+        if (g_srcSub && n > 0) CamSrcFeed(b, n, g_sgW, g_sgH, g_sgTop);      // оверлей камеры в записи: кадр без поворота окна
         LONG rot = g_camRot;
         if (rot && n > 0 && g_sgW > 0 && g_sgH > 0 && (long)((g_sgW * 3 + 3) & ~3) * g_sgH <= n) {     // поворот для показа: в потоке графа, окну остаётся только вывести
             long need = (long)(((((rot & 1) ? g_sgH : g_sgW) * 3 + 3) & ~3)) * ((rot & 1) ? g_sgW : g_sgH);
@@ -5802,8 +5834,7 @@ static void Sync(void) {                                                        
     g_nid.hIcon = (need && g_iconRec) ? g_iconRec : g_icon;
     if (g_nid.hWnd) Shell_NotifyIconW(NIM_MODIFY, &g_nid);
 }
-static void Give(const wchar_t *name) {                                              // окно превью берёт камеру: регистратор её отпускает
-    wchar_t k[64]; CrKey(name, k); lstrcpynW(g_camBusy, k, 80);
+static void Yield(const wchar_t *k) {                                               // регистратор отпускает камеру (ключ k), не занимая её за кого-то
     if (!csInit) return;
     for (int i = 0; i < 40; i++) {
         if (TryEnterCriticalSection(&cs)) {
@@ -5812,6 +5843,9 @@ static void Give(const wchar_t *name) {                                         
         }
         Sleep(100);
     }
+}
+static void Give(const wchar_t *name) {                                              // окно превью берёт камеру: регистратор её отпускает
+    wchar_t k[64]; CrKey(name, k); lstrcpynW(g_camBusy, k, 80); Yield(k);
 }
 /* --- окно настроек --- */
 static HWND eInt, eDir, eLim, eQ, eFree, eFrom, eTo, eMot, kDark, kStamp; static CamRec *dc_; static HFONT dfnt;
@@ -7311,9 +7345,20 @@ static void Dir(wchar_t *d) {
 /* --- оверлей ввода: пресеты input-overlay (json + png-атлас) --- */
 static BOOL KeyOn(int c) { return g_ioKey[c] || GetTickCount() - g_ioHit[c] < 70; }
 static BOOL MouseOn(int c) { return g_ioMouse[c] || GetTickCount() - g_ioMHit[c] < 70; }
-struct OvPre { wchar_t grp[48], stem[64], json[MAX_PATH], png[MAX_PATH]; };
+struct OvPre { wchar_t grp[48], stem[64], json[MAX_PATH], png[MAX_PATH]; BOOL cam; };       // cam: пресет веб-камеры (json с ключом dkeys_camera, без png)
 struct OvEl { int t, code, px, py, mx, my, mw, mh; };
-struct Ov { OvPre *pr; OvCfg *c; int cw, ch, n; OvEl *el; GpImage *img; };
+struct OvCam {                                                       // параметры пресета камеры (plan_cam_overlay.md, раздел 2); размеры в px при масштабе 100%
+    wchar_t dev[80], mask[64];                                       // dev: имя камеры (пусто - из [Camera] / первая); mask: имя svg/png рядом с пресетом
+    int w, h, rotate, mirror;                                        // rotate: 0/90/180/270
+    int crop[4], cropPct[4];                                         // top,right,bottom,left; cropPct: значение в % кадра, иначе px исходного кадра
+    int bri, con, sat, gam;                                          // adjust
+    int chKey, chTol, chSoft;                                        // chroma: ключ 0xRRGGBB, -1 - выкл
+    int fit, shape, radius;                                          // fit: 0 cover, 1 contain; shape: 0 rect, 1 round, 2 circle
+    int bw, bcol, bop;                                               // border: толщина, цвет 0xRRGGBB, непрозрачность %
+    int shSize, shOp, shX, shY;                                      // shadow
+    int opacity, angle, fps, resW, resH;                             // resolution ШxВ (0 - авто)
+};
+struct Ov { OvPre *pr; OvCfg *c; int cw, ch, n; OvEl *el; GpImage *img; OvCam *cam; };
 #define NOVL 6                                                       // сколько оверлеев одновременно
 static OvPre pre[24]; static int npre;
 
@@ -7333,6 +7378,92 @@ static int JInt(const char *&q, const char *e) {                              //
     if (q < e && *q == '.') { q++; while (q < e && *q >= '0' && *q <= '9') q++; }
     return neg ? -v : v;
 }
+static const char *JTop(const char *s, const char *e, const char *key) {     // как JFind, но только ключи верхнего уровня (вложенные {...} и [...] пропускаются, строки учитываются)
+    int kl = lstrlenA(key), dp = 0;
+    for (const char *p = s; p < e; p++) {
+        if (*p == '{' || *p == '[') dp++;
+        else if (*p == '}' || *p == ']') dp--;
+        else if (*p == '"') {
+            const char *b = ++p; while (p < e && *p != '"') { if (*p == '\\') p++; p++; }
+            if (dp == 1 && p - b == kl && !memcmp(b, key, kl)) {
+                const char *q = p + 1; while (q < e && (*q == ' ' || *q == '\t' || *q == '\r' || *q == '\n')) q++;
+                if (q < e && *q == ':') { q++; while (q < e && (*q == ' ' || *q == '\t' || *q == '\r' || *q == '\n')) q++; return q; }
+            }
+        }
+    }
+    return NULL;
+}
+static int JClamp(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v; }
+static const char *JObj(const char *s, const char *e, const char *key, const char **oe) {   // вложенный объект "key": {...} -> внутренность (без вложенности), иначе NULL
+    const char *q = JTop(s, e, key); if (!q || q >= e || *q != '{') return NULL;
+    const char *d = q; while (d < e && *d != '}') d++;
+    *oe = d; return q + 1;
+}
+static BOOL JStr(const char *s, const char *e, const char *key, wchar_t *out, int n) {   // строка (UTF-8, без экранирования) -> out
+    const char *q = JTop(s, e, key); out[0] = 0;
+    if (!q || q >= e || *q != '"') return FALSE;
+    const char *d = ++q; while (d < e && *d != '"') d++;
+    int l = MultiByteToWideChar(CP_UTF8, 0, q, (int)(d - q), out, n - 1); out[l > 0 ? l : 0] = 0; return TRUE;
+}
+static int JBool(const char *s, const char *e, const char *key, int def) {
+    const char *q = JTop(s, e, key); if (!q || q >= e) return def;
+    if (e - q >= 4 && !memcmp(q, "true", 4)) return 1;
+    if (e - q >= 5 && !memcmp(q, "false", 5)) return 0;
+    if (*q == '1') return 1; if (*q == '0') return 0; return def;
+}
+static int JCol(const char *s, const char *e, const char *key, int def) {         // RRGGBB с # или без; пусто / не цвет -> def
+    const char *q = JFind(s, e, key); if (!q || q >= e || *q != '"') return def;
+    q++; if (q < e && *q == '#') q++;
+    int v = 0, n = 0;
+    for (; q < e && n < 6; q++, n++) { int d = *q >= '0' && *q <= '9' ? *q - '0' : *q >= 'a' && *q <= 'f' ? *q - 'a' + 10 : *q >= 'A' && *q <= 'F' ? *q - 'A' + 10 : -1; if (d < 0) break; v = v * 16 + d; }
+    return n == 6 ? v : def;
+}
+static void JCrop(const char *b, const char *d, const char *key, int *v, int *pct) {   // число (px) или "N%"
+    *v = 0; *pct = 0; const char *q = JFind(b, d, key); if (!q || q >= d) return;
+    *v = JClamp(JInt(q, d), 0, 100000);
+    if (q < d && *q == '%') { *pct = 1; if (*v > 100) *v = 100; }
+}
+static void CamParse(const char *s, const char *e, OvCam *c) {
+    const char *q, *b, *d;
+    c->w = 320; c->h = 240; c->gam = 100; c->chKey = -1; c->chTol = 30; c->chSoft = 10; c->bcol = 0xFFFFFF; c->bop = 100; c->shOp = 40; c->opacity = 100;
+    JStr(s, e, "dkeys_camera", c->dev, 80); JStr(s, e, "mask", c->mask, 64);
+    if ((q = JTop(s, e, "width"))) c->w = JClamp(JInt(q, e), 16, 4000);
+    if ((q = JTop(s, e, "height"))) c->h = JClamp(JInt(q, e), 16, 4000);
+    if ((q = JTop(s, e, "rotate"))) { int r = ((JInt(q, e) % 360) + 360) % 360; c->rotate = r == 90 || r == 180 || r == 270 ? r : 0; }
+    c->mirror = JBool(s, e, "mirror", 0);
+    if ((b = JObj(s, e, "crop", &d))) { JCrop(b, d, "top", &c->crop[0], &c->cropPct[0]); JCrop(b, d, "right", &c->crop[1], &c->cropPct[1]); JCrop(b, d, "bottom", &c->crop[2], &c->cropPct[2]); JCrop(b, d, "left", &c->crop[3], &c->cropPct[3]); }
+    if ((b = JObj(s, e, "adjust", &d))) {
+        if ((q = JFind(b, d, "brightness"))) c->bri = JClamp(JInt(q, d), -100, 100);
+        if ((q = JFind(b, d, "contrast"))) c->con = JClamp(JInt(q, d), -100, 100);
+        if ((q = JFind(b, d, "saturation"))) c->sat = JClamp(JInt(q, d), -100, 100);
+        if ((q = JFind(b, d, "gamma"))) c->gam = JClamp(JInt(q, d), 10, 300);
+    }
+    if ((b = JObj(s, e, "chroma", &d))) {
+        c->chKey = JCol(b, d, "color", -1);
+        if ((q = JFind(b, d, "tolerance"))) c->chTol = JClamp(JInt(q, d), 0, 100);
+        if ((q = JFind(b, d, "soft"))) c->chSoft = JClamp(JInt(q, d), 0, 100);
+    }
+    wchar_t t[16];
+    if (JStr(s, e, "fit", t, 16)) c->fit = !lstrcmpiW(t, L"contain");
+    if (JStr(s, e, "shape", t, 16)) c->shape = !lstrcmpiW(t, L"round") ? 1 : !lstrcmpiW(t, L"circle") ? 2 : 0;
+    if ((q = JTop(s, e, "radius"))) c->radius = JClamp(JInt(q, e), 0, 4000);
+    if ((b = JObj(s, e, "border", &d))) {
+        if ((q = JFind(b, d, "width"))) c->bw = JClamp(JInt(q, d), 0, 500);
+        c->bcol = JCol(b, d, "color", 0xFFFFFF);
+        if ((q = JFind(b, d, "opacity"))) c->bop = JClamp(JInt(q, d), 0, 100);
+    }
+    if ((b = JObj(s, e, "shadow", &d))) {
+        if ((q = JFind(b, d, "size"))) c->shSize = JClamp(JInt(q, d), 0, 500);
+        if ((q = JFind(b, d, "opacity"))) c->shOp = JClamp(JInt(q, d), 0, 100);
+        if ((q = JFind(b, d, "x"))) c->shX = JClamp(JInt(q, d), -500, 500);
+        if ((q = JFind(b, d, "y"))) c->shY = JClamp(JInt(q, d), -500, 500);
+    }
+    if ((q = JTop(s, e, "opacity"))) c->opacity = JClamp(JInt(q, e), 0, 100);
+    if ((q = JTop(s, e, "angle"))) c->angle = JClamp(JInt(q, e), -45, 45);
+    if ((q = JTop(s, e, "fps"))) c->fps = JClamp(JInt(q, e), 0, 240);
+    if (JStr(s, e, "resolution", t, 16)) { const wchar_t *x = t; int a = 0, bb = 0; while (*x >= L'0' && *x <= L'9') a = a * 10 + *x++ - L'0'; if (*x == L'x' || *x == L'X' || *x == 0xD7) { x++; while (*x >= L'0' && *x <= L'9') bb = bb * 10 + *x++ - L'0'; if (a > 0 && bb > 0) { c->resW = a; c->resH = bb; } } }
+}
+static void CamInvalidate(const wchar_t *stem);
 static BOOL OvLoad(OvPre *p, OvCfg *c, Ov *o) {
     memset(o, 0, sizeof *o); o->pr = p; o->c = c;
     HANDLE f = CreateFileW(p->json, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
@@ -7341,6 +7472,11 @@ static BOOL OvLoad(OvPre *p, OvCfg *c, Ov *o) {
     if (!sz || sz > 4000000) { CloseHandle(f); return FALSE; }
     char *s = (char *)Alloc(sz + 1); ReadFile(f, s, sz, &rd, NULL); CloseHandle(f); s[rd] = 0;
     const char *e = s + rd, *q;
+    if (p->cam) {                                                    // камера: рисовать пока нечего (этап 1), только размер
+        OvCam *cm = (OvCam *)Alloc(sizeof(OvCam)); if (!cm) { Free(s); return FALSE; }
+        CamParse(s, e, cm); Free(s);
+        o->cam = cm; o->cw = cm->w; o->ch = cm->h; CamInvalidate(p->stem); return TRUE;
+    }
     if ((q = JFind(s, e, "overlay_width"))) o->cw = JInt(q, e);
     if ((q = JFind(s, e, "overlay_height"))) o->ch = JInt(q, e);
     const char *el = JFind(s, e, "elements"); int n = 0;
@@ -7377,9 +7513,279 @@ static BOOL OvLoad(OvPre *p, OvCfg *c, Ov *o) {
     if (!o->n || !o->img) { Free(o->el); o->el = NULL; if (o->img) GdipDisposeImage(o->img); o->img = NULL; return FALSE; }
     return TRUE;
 }
-static void OvFree(Ov *o) { Free(o->el); o->el = NULL; if (o->img) GdipDisposeImage(o->img); o->img = NULL; }
+static void OvFree(Ov *o) { Free(o->cam); o->cam = NULL; Free(o->el); o->el = NULL; if (o->img) GdipDisposeImage(o->img); o->img = NULL; }
+/* --- камера: готовый буфер оверлея (общий кэш для потока записи, экранных окон и редактора) ---
+   Один слот на пресет (по имени). Слои размера «изображение W×H»: mask (альфа маски, 8 бит), img (PARGB: заглушка, на этапе 5 - живой кадр; всегда уже × маска).
+   Слои размера «с полями LW×LH» (рамка и тень выходят за изображение): sr (готовые тень + рамка, PARGB) и px (итог: sr, поверх img, × opacity).
+   Точка привязки (x,y из ini) и cw/ch остаются у самого изображения W×H; слой рисуется со сдвигом -(pl,pt) (поля слева/сверху). Размер с полями и сдвиг даёт OvDim.
+   Пересчёт - при смене размера «пресет × масштаб», параметров, и после OvLoad (CamInvalidate: файл маски или json могли измениться). */
+struct CamBuf { wchar_t stem[64], mfile[64]; int key[12]; int W, H, LW, LH, pl, pt; BYTE *mask; DWORD *img, *sr, *px; DWORD frame; };
+static CamBuf camBuf[8]; static CRITICAL_SECTION camCs; static volatile LONG camSt;
+static void CamLock(void) {
+    if (InterlockedCompareExchange(&camSt, 1, 0) == 0) { InitializeCriticalSection(&camCs); camSt = 2; }
+    else while (camSt != 2) Sleep(0);
+    EnterCriticalSection(&camCs);
+}
+static void CamInvalidate(const wchar_t *stem) {
+    CamLock();
+    for (int i = 0; i < 8; i++) if (!lstrcmpiW(camBuf[i].stem, stem)) camBuf[i].key[0] = 0;
+    LeaveCriticalSection(&camCs);
+}
+struct CamGeo { int W, H, r, bw, sh, br, sx, sy, pl, pt, pr, pb, LW, LH; };   // размеры «пресет × масштаб»; bw/sh/br/sx/sy - рамка, радиус тени, радиус одного box-прохода, смещение тени
+static int CamRound(float v) { return (int)(v + (v < 0 ? -0.5f : 0.5f)); }
+static void CamGeoGet(const OvCam *c, float s, CamGeo *g) {
+    memset(g, 0, sizeof *g);
+    g->W = (int)(c->w * s + 0.5f); g->H = (int)(c->h * s + 0.5f); g->r = (int)(c->radius * s + 0.5f);
+    if (g->r > g->W / 2) g->r = g->W / 2; if (g->r > g->H / 2) g->r = g->H / 2;
+    if (c->bw > 0) { g->bw = (int)(c->bw * s + 0.5f); if (g->bw < 1) g->bw = 1; }
+    if (c->shSize > 0 && c->shOp > 0) {
+        g->sh = (int)(c->shSize * s + 0.5f); if (g->sh < 1) g->sh = 1;
+        g->br = (g->sh + 2) / 3; g->sx = CamRound(c->shX * s); g->sy = CamRound(c->shY * s);
+    }
+    int ext = 3 * g->br; g->pl = g->pr = g->pt = g->pb = g->bw;
+    if (g->sh) {
+        if (g->bw + ext - g->sx > g->pl) g->pl = g->bw + ext - g->sx;
+        if (g->bw + ext + g->sx > g->pr) g->pr = g->bw + ext + g->sx;
+        if (g->bw + ext - g->sy > g->pt) g->pt = g->bw + ext - g->sy;
+        if (g->bw + ext + g->sy > g->pb) g->pb = g->bw + ext + g->sy;
+    }
+    g->LW = g->W + g->pl + g->pr; g->LH = g->H + g->pt + g->pb;
+}
+static void OvDim(Ov *o, float s, int *W, int *H, int *dx, int *dy) {         // размер оверлея на экране (камера - с полями под рамку и тень) и сдвиг точки привязки внутри него
+    if (o->cam) { CamGeo g; CamGeoGet(o->cam, s, &g); *W = g.LW; *H = g.LH; *dx = g.pl; *dy = g.pt; return; }
+    *W = (int)(o->cw * s + 0.5f); *H = (int)(o->ch * s + 0.5f); *dx = *dy = 0;
+}
+static void CamShapePath(GpPath *p, int shape, int W, int H, int r) {   // контур формы (rect / round / circle - эллипс по W×H)
+    if (shape == 2) { GdipAddPathEllipse(p, 0, 0, (REAL)W, (REAL)H); return; }
+    if (shape == 1 && r > 0) {
+        float d = (float)r * 2;
+        GdipAddPathArc(p, 0, 0, d, d, 180, 90); GdipAddPathArc(p, W - d, 0, d, d, 270, 90);
+        GdipAddPathArc(p, W - d, H - d, d, d, 0, 90); GdipAddPathArc(p, 0, H - d, d, d, 90, 90);
+        GdipClosePathFigure(p); return;
+    }
+    GdipAddPathRectangle(p, 0, 0, (REAL)W, (REAL)H);
+}
+static BOOL CamSvg(const wchar_t *path, int W, int H, DWORD *out) {      // svg -> PARGB W×H (viewBox растягивается на W×H); Direct2D, Win10 1703+
+    HMODULE dll = LoadLibraryExW(L"d2d1.dll", NULL, 0x800);              // LOAD_LIBRARY_SEARCH_SYSTEM32
+    if (!dll) return FALSE;
+    typedef HRESULT (WINAPI *PCF)(D2D1_FACTORY_TYPE, REFIID, const D2D1_FACTORY_OPTIONS *, void **);
+    PCF cf = (PCF)GetProcAddress(dll, "D2D1CreateFactory"); BOOL ok = FALSE;
+    HANDLE f = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    DWORD sz = f != INVALID_HANDLE_VALUE ? GetFileSize(f, NULL) : 0, rd = 0;
+    IStream *st = NULL; IWICImagingFactory *wf = NULL; IWICBitmap *wb = NULL; ID2D1Factory *df = NULL; ID2D1RenderTarget *rt = NULL;
+    ID2D1DeviceContext5 *dc = NULL; ID2D1SvgDocument *sv = NULL; ID2D1SvgElement *root = NULL; IWICBitmapLock *lk = NULL;
+    if (cf && sz && sz <= 4000000 && SUCCEEDED(CreateStreamOnHGlobal(NULL, TRUE, &st))) {
+        char *buf = (char *)Alloc(sz); ULONG wr = 0;
+        if (buf) { ReadFile(f, buf, sz, &rd, NULL); st->Write(buf, rd, &wr); Free(buf); }
+        LARGE_INTEGER z; z.QuadPart = 0; st->Seek(z, STREAM_SEEK_SET, NULL);
+        D2D1_RENDER_TARGET_PROPERTIES rp; memset(&rp, 0, sizeof rp);
+        rp.type = D2D1_RENDER_TARGET_TYPE_SOFTWARE; rp.pixelFormat.format = DXGI_FORMAT_B8G8R8A8_UNORM; rp.pixelFormat.alphaMode = D2D1_ALPHA_MODE_PREMULTIPLIED;
+        D2D1_SIZE_F vp = { (FLOAT)W, (FLOAT)H };
+        if (rd && SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, NULL, CLSCTX_INPROC_SERVER, __uuidof(IWICImagingFactory), (void **)&wf))
+            && SUCCEEDED(wf->CreateBitmap(W, H, GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad, &wb))
+            && SUCCEEDED(cf(D2D1_FACTORY_TYPE_SINGLE_THREADED, __uuidof(ID2D1Factory), NULL, (void **)&df))
+            && SUCCEEDED(df->CreateWicBitmapRenderTarget(wb, rp, &rt))
+            && SUCCEEDED(rt->QueryInterface(__uuidof(ID2D1DeviceContext5), (void **)&dc))
+            && SUCCEEDED(dc->CreateSvgDocument(st, vp, &sv))) {
+            sv->GetRoot(&root);
+            if (root) {
+                D2D1_SVG_LENGTH wl = { (FLOAT)W, D2D1_SVG_LENGTH_UNITS_NUMBER }, hl = { (FLOAT)H, D2D1_SVG_LENGTH_UNITS_NUMBER };
+                D2D1_SVG_PRESERVE_ASPECT_RATIO par; par.defer = FALSE; par.align = D2D1_SVG_ASPECT_ALIGN_NONE; par.meetOrSlice = D2D1_SVG_ASPECT_SCALING_MEET;
+                root->SetAttributeValue(L"width", D2D1_SVG_ATTRIBUTE_POD_TYPE_LENGTH, &wl, sizeof wl);
+                root->SetAttributeValue(L"height", D2D1_SVG_ATTRIBUTE_POD_TYPE_LENGTH, &hl, sizeof hl);
+                root->SetAttributeValue(L"preserveAspectRatio", D2D1_SVG_ATTRIBUTE_POD_TYPE_PRESERVE_ASPECT_RATIO, &par, sizeof par);
+            }
+            dc->BeginDraw(); D2D1_COLOR_F clr = { 0, 0, 0, 0 }; dc->Clear(&clr); dc->DrawSvgDocument(sv);
+            if (SUCCEEDED(dc->EndDraw()) && SUCCEEDED(wb->Lock(NULL, WICBitmapLockRead, &lk))) {
+                UINT stride = 0, n = 0; BYTE *p = NULL; lk->GetStride(&stride); lk->GetDataPointer(&n, &p);
+                if (p && stride >= (UINT)W * 4) { for (int y = 0; y < H; y++) memcpy(out + (SIZE_T)y * W, p + (SIZE_T)y * stride, (SIZE_T)W * 4); ok = TRUE; }
+            }
+        }
+    }
+    if (lk) lk->Release(); if (root) root->Release(); if (sv) sv->Release(); if (dc) dc->Release(); if (rt) rt->Release();
+    if (df) df->Release(); if (wb) wb->Release(); if (wf) wf->Release(); if (st) st->Release();
+    if (f != INVALID_HANDLE_VALUE) CloseHandle(f);
+    FreeLibrary(dll); return ok;
+}
+static BOOL CamMaskFile(Ov *o, int W, int H, DWORD *img) {              // маска из файла рядом с json пресета -> img (PARGB W×H, обнулён); FALSE - нет файла / ошибка (берётся shape)
+    const wchar_t *m = o->cam->mask; if (!m[0]) return FALSE;
+    for (const wchar_t *p = m; *p; p++) if (*p == L'\\' || *p == L'/' || *p == L':') { Log(L"cam %s: mask name with a path - ignored", o->pr->stem); return FALSE; }
+    wchar_t path[MAX_PATH]; lstrcpynW(path, o->pr->json, MAX_PATH);
+    int n = lstrlenW(path); while (n > 0 && path[n - 1] != L'\\') n--;
+    path[n] = 0; Cat(path, MAX_PATH, m);
+    int ml = lstrlenW(m); BOOL ok = FALSE;
+    if (ml > 4 && !lstrcmpiW(m + ml - 4, L".svg")) ok = CamSvg(path, W, H, img);
+    else {
+        GpImage *im = NULL; GdipLoadImageFromFile(path, &im);
+        if (im) {
+            GpBitmap *bm = NULL; GpGraphics *g = NULL; GdipCreateBitmapFromScan0(W, H, W * 4, PixelFormat32bppPARGB, (BYTE *)img, &bm);
+            if (bm) GdipGetImageGraphicsContext((GpImage *)bm, &g);
+            if (g) {
+                GdipSetInterpolationMode(g, InterpolationModeHighQualityBicubic); GdipSetPixelOffsetMode(g, PixelOffsetModeHalf);
+                GpImageAttributes *ia = NULL; GdipCreateImageAttributes(&ia); if (ia) GdipSetImageAttributesWrapMode(ia, WrapModeTileFlipXY, 0, FALSE);
+                UINT iw = 0, ih = 0; GdipGetImageWidth(im, &iw); GdipGetImageHeight(im, &ih);
+                ok = GdipDrawImageRectRectI(g, im, 0, 0, W, H, 0, 0, (INT)iw, (INT)ih, UnitPixel, ia, NULL, NULL) == Ok;
+                GdipFlush(g, FlushIntentionSync); if (ia) GdipDisposeImageAttributes(ia); GdipDeleteGraphics(g);
+            }
+            if (bm) GdipDisposeImage((GpImage *)bm);
+            GdipDisposeImage(im);
+        }
+    }
+    if (!ok) { Log(L"cam %s: mask %s not loaded - using shape", o->pr->stem, m); memset(img, 0, (SIZE_T)W * H * 4); }
+    return ok;
+}
+static DWORD PxOver(DWORD t, DWORD bt) {                                  // t поверх bt, оба PARGB
+    DWORD inv = 255 - (t >> 24); if (!inv) return t;
+    DWORD r = 0;
+    for (int sh = 0; sh < 32; sh += 8) { DWORD x = ((bt >> sh) & 255) * inv + 128; x = (x + (x >> 8)) >> 8; DWORD y = ((t >> sh) & 255) + x; if (y > 255) y = 255; r |= y << sh; }
+    return r;
+}
+static void CamBoxH(const BYTE *s, BYTE *d, int W, int H, int r) {        // box blur по строкам, радиус r, за краем - 0
+    int div = 2 * r + 1;
+    for (int y = 0; y < H; y++) {
+        const BYTE *a = s + (SIZE_T)y * W; BYTE *b = d + (SIZE_T)y * W; int sum = 0;
+        for (int x = 0; x <= r && x < W; x++) sum += a[x];
+        for (int x = 0; x < W; x++) { b[x] = (BYTE)(sum / div); if (x + r + 1 < W) sum += a[x + r + 1]; if (x - r >= 0) sum -= a[x - r]; }
+    }
+}
+static void CamBoxV(const BYTE *s, BYTE *d, int W, int H, int r) {        // то же по столбцам
+    int div = 2 * r + 1;
+    for (int x = 0; x < W; x++) {
+        int sum = 0;
+        for (int y = 0; y <= r && y < H; y++) sum += s[(SIZE_T)y * W + x];
+        for (int y = 0; y < H; y++) { d[(SIZE_T)y * W + x] = (BYTE)(sum / div); if (y + r + 1 < H) sum += s[(SIZE_T)(y + r + 1) * W + x]; if (y - r >= 0) sum -= s[(SIZE_T)(y - r) * W + x]; }
+    }
+}
+static void CamFx(CamBuf *b, const CamGeo *G, const OvCam *c) {          // sr: тень и рамка по контуру маски (рамка - расширение маски минус маска; тень - размытая альфа маски ∪ рамки)
+    int LW = G->LW, LH = G->LH, W = G->W, H = G->H, bw = G->bw; SIZE_T n = (SIZE_T)LW * LH;
+    BYTE *a = (BYTE *)Alloc(n), *ring = bw ? (BYTE *)Alloc(n) : NULL;
+    if (!a || (bw && !ring)) { Free(a); Free(ring); return; }
+    for (int y = 0; y < H; y++) memcpy(a + (SIZE_T)(y + G->pt) * LW + G->pl, b->mask + (SIZE_T)y * W, W);
+    if (bw) {
+        unsigned short *d = (unsigned short *)Alloc(n * 2);
+        if (d) {                                                         // расстояние до маски (≥128), chamfer 3-4 (в 1/3 px), два прохода
+            for (SIZE_T i = 0; i < n; i++) d[i] = a[i] >= 128 ? 0 : 30000;
+            for (int y = 0; y < LH; y++) for (int x = 0; x < LW; x++) {
+                SIZE_T i = (SIZE_T)y * LW + x; int v = d[i], t;
+                if (x > 0 && (t = d[i - 1] + 3) < v) v = t;
+                if (y > 0) {
+                    if ((t = d[i - LW] + 3) < v) v = t;
+                    if (x > 0 && (t = d[i - LW - 1] + 4) < v) v = t;
+                    if (x < LW - 1 && (t = d[i - LW + 1] + 4) < v) v = t;
+                }
+                d[i] = (unsigned short)v;
+            }
+            for (int y = LH - 1; y >= 0; y--) for (int x = LW - 1; x >= 0; x--) {
+                SIZE_T i = (SIZE_T)y * LW + x; int v = d[i], t;
+                if (x < LW - 1 && (t = d[i + 1] + 3) < v) v = t;
+                if (y < LH - 1) {
+                    if ((t = d[i + LW] + 3) < v) v = t;
+                    if (x < LW - 1 && (t = d[i + LW + 1] + 4) < v) v = t;
+                    if (x > 0 && (t = d[i + LW - 1] + 4) < v) v = t;
+                }
+                d[i] = (unsigned short)v;
+            }
+            int lim = bw * 3 + 2;
+            for (SIZE_T i = 0; i < n; i++) {
+                int e = (lim - d[i]) * 85; if (e < 0) e = 0; if (e > 255) e = 255;
+                ring[i] = (BYTE)(e > a[i] ? e - a[i] : 0); if (e > a[i]) a[i] = (BYTE)e;     // a: маска ∪ рамка
+            }
+            Free(d);
+        }
+    }
+    BYTE *s0 = NULL, *s1 = NULL;
+    if (G->sh) {
+        s0 = (BYTE *)Alloc(n); s1 = (BYTE *)Alloc(n);
+        if (s0 && s1) {
+            for (int y = 0; y < LH; y++) { int yy = y - G->sy; if (yy < 0 || yy >= LH) continue; for (int x = 0; x < LW; x++) { int xx = x - G->sx; if (xx >= 0 && xx < LW) s0[(SIZE_T)y * LW + x] = a[(SIZE_T)yy * LW + xx]; } }
+            for (int k = 0; k < 3; k++) { CamBoxH(s0, s1, LW, LH, G->br); CamBoxV(s1, s0, LW, LH, G->br); }
+        } else { Free(s0); Free(s1); s0 = s1 = NULL; }
+    }
+    DWORD R = (c->bcol >> 16) & 255, Gc = (c->bcol >> 8) & 255, B = c->bcol & 255;
+    for (SIZE_T i = 0; i < n; i++) {
+        DWORD px = 0;
+        if (s0) px = ((DWORD)s0[i] * c->shOp / 100) << 24;                // тень чёрная: PARGB = только альфа
+        if (ring && ring[i]) {
+            DWORD ra = (DWORD)ring[i] * c->bop / 100;
+            if (ra) px = PxOver((ra << 24) | ((R * ra + 127) / 255 << 16) | ((Gc * ra + 127) / 255 << 8) | ((B * ra + 127) / 255), px);
+        }
+        b->sr[i] = px;
+    }
+    Free(a); Free(ring); Free(s0); Free(s1);
+}
+static void CamCompose(CamBuf *b, int opacity) {                         // px = sr, поверх img (кадр × маска), всё × opacity
+    int W = b->W, H = b->H, LW = b->LW, LH = b->LH; SIZE_T n = (SIZE_T)LW * LH;
+    if (b->sr) memcpy(b->px, b->sr, n * 4); else memset(b->px, 0, n * 4);
+    for (int y = 0; y < H; y++) {
+        DWORD *d = b->px + (SIZE_T)(y + b->pt) * LW + b->pl; const DWORD *s = b->img + (SIZE_T)y * W;
+        for (int x = 0; x < W; x++) if (s[x]) d[x] = PxOver(s[x], d[x]);
+    }
+    if (opacity < 100) {
+        DWORD o = (DWORD)opacity * 255 / 100;
+        for (SIZE_T i = 0; i < n; i++) {
+            DWORD p = b->px[i]; if (!p) continue; DWORD r = 0;
+            for (int sh = 0; sh < 32; sh += 8) { DWORD x = ((p >> sh) & 255) * o + 128; r |= ((x + (x >> 8)) >> 8) << sh; }
+            b->px[i] = r;
+        }
+    }
+}
+static void CamBuild(CamBuf *b, Ov *o, const CamGeo *G) {                 // маска (файл или shape) + заглушка (серый × маска, по центру логотип DK) + тень/рамка + итог
+    OvCam *c = o->cam; int W = G->W, H = G->H, LW = G->LW, LH = G->LH; SIZE_T n = (SIZE_T)W * H;
+    Free(b->mask); Free(b->img); Free(b->sr); Free(b->px); b->mask = NULL; b->img = b->sr = b->px = NULL;
+    b->W = W; b->H = H; b->LW = LW; b->LH = LH; b->pl = G->pl; b->pt = G->pt; b->key[0] = 0;
+    b->mask = (BYTE *)Alloc(n); b->img = (DWORD *)Alloc(n * 4); b->px = (DWORD *)Alloc((SIZE_T)LW * LH * 4);
+    if (G->bw || G->sh) b->sr = (DWORD *)Alloc((SIZE_T)LW * LH * 4);
+    if (!b->mask || !b->img || !b->px || ((G->bw || G->sh) && !b->sr)) { Free(b->mask); Free(b->img); Free(b->sr); Free(b->px); b->mask = NULL; b->img = b->sr = b->px = NULL; return; }
+    BOOL fromFile = CamMaskFile(o, W, H, b->img);
+    GpBitmap *bm = NULL; GpGraphics *g = NULL; GdipCreateBitmapFromScan0(W, H, W * 4, PixelFormat32bppPARGB, (BYTE *)b->img, &bm);
+    if (bm) GdipGetImageGraphicsContext((GpImage *)bm, &g);
+    if (g && !fromFile) {                                                // форма из shape: белая заливка с AA
+        GpPath *p = NULL; GpSolidFill *br = NULL; GdipCreatePath(FillModeAlternate, &p); GdipCreateSolidFill(0xFFFFFFFF, &br);
+        GdipSetSmoothingMode(g, SmoothingModeAntiAlias); GdipSetPixelOffsetMode(g, PixelOffsetModeHalf);
+        if (p && br) { CamShapePath(p, c->shape, W, H, G->r); GdipFillPath(g, br, p); GdipFlush(g, FlushIntentionSync); }
+        if (br) GdipDeleteBrush(br); if (p) GdipDeletePath(p);
+    }
+    for (SIZE_T i = 0; i < n; i++) { b->mask[i] = (BYTE)(b->img[i] >> 24); b->img[i] = 0xFF808080; }   // альфа маски отдельно; заглушка: #808080
+    int sz = (W < H ? W : H) / 4;
+    if (g && sz >= 8) {
+        HICON ic = (HICON)LoadImageW(g_inst, MAKEINTRESOURCEW(1), IMAGE_ICON, sz, sz, LR_DEFAULTCOLOR); GpBitmap *ib = NULL;
+        if (ic) { GdipCreateBitmapFromHICON(ic, &ib); DestroyIcon(ic); }
+        if (ib) { GdipSetInterpolationMode(g, InterpolationModeHighQualityBicubic); GdipDrawImageRectI(g, (GpImage *)ib, (W - sz) / 2, (H - sz) / 2, sz, sz); GdipDisposeImage((GpImage *)ib); }
+        GdipFlush(g, FlushIntentionSync);
+    }
+    if (g) GdipDeleteGraphics(g); if (bm) GdipDisposeImage((GpImage *)bm);
+    for (SIZE_T i = 0; i < n; i++) {                                     // img × маска
+        DWORD m = b->mask[i], p = b->img[i]; if (m == 255) continue; if (!m) { b->img[i] = 0; continue; }
+        DWORD r = 0; for (int sh = 0; sh < 32; sh += 8) { DWORD x = ((p >> sh) & 255) * m + 128; r |= ((x + (x >> 8)) >> 8) << sh; }
+        b->img[i] = r;
+    }
+    if (b->sr) CamFx(b, G, c);
+    CamCompose(b, c->opacity);
+}
+static void CamDraw(GpGraphics *g, Ov *o, float ox, float oy, float s) {  // ox, oy - точка привязки (левый верхний угол самого изображения, не полей)
+    OvCam *c = o->cam; CamGeo G; CamGeoGet(c, s, &G);
+    if (G.W < 1 || G.H < 1 || G.LW > 4096 || G.LH > 4096) return;
+    int key[12] = { G.W, G.H, c->shape, G.r, G.bw, c->bcol, c->bop, G.sh, c->shOp, G.sx, G.sy, c->opacity };
+    CamLock();
+    CamBuf *b = NULL, *old = &camBuf[0];
+    for (int i = 0; i < 8 && !b; i++) if (!lstrcmpiW(camBuf[i].stem, o->pr->stem)) b = &camBuf[i];
+    if (!b) { for (int i = 0; i < 8; i++) if (!camBuf[i].px) { old = &camBuf[i]; break; } b = old; lstrcpynW(b->stem, o->pr->stem, 64); b->key[0] = 0; }   // нет слота - занять первый (не больше 6 камер, NOVL)
+    if (!b->px || memcmp(b->key, key, sizeof key) || lstrcmpW(b->mfile, c->mask)) {
+        CamBuild(b, o, &G); memcpy(b->key, key, sizeof key); lstrcpynW(b->mfile, c->mask, 64);
+    }
+    if (b->px) {
+        GpBitmap *bm = NULL; GdipCreateBitmapFromScan0(b->LW, b->LH, b->LW * 4, PixelFormat32bppPARGB, (BYTE *)b->px, &bm);
+        if (bm) {
+            GdipSetInterpolationMode(g, InterpolationModeNearestNeighbor); GdipSetPixelOffsetMode(g, PixelOffsetModeHalf);
+            GdipDrawImageRectRectI(g, (GpImage *)bm, (int)ox - b->pl, (int)oy - b->pt, b->LW, b->LH, 0, 0, b->LW, b->LH, UnitPixel, NULL, NULL, NULL);
+            GdipFlush(g, FlushIntentionSync); GdipDisposeImage((GpImage *)bm);          // пока буфер под замком
+        }
+    }
+    LeaveCriticalSection(&camCs);
+}
 // Отрисовка пресета в точку (ox, oy) с масштабом s. Нажатая версия спрайта лежит в атласе на 2 px ниже обычной.
 static void DrawOv(GpGraphics *g, Ov *o, float ox, float oy, float s, int fl) {   // fl: 1 - не показывать клавиши (поле пароля), 2 - показать всё нажатым (настройка)
+    if (o->cam) { CamDraw(g, o, ox, oy, s); return; }
     DWORD now = GetTickCount();
     GdipSetInterpolationMode(g, s == 1.f ? InterpolationModeNearestNeighbor : InterpolationModeHighQualityBilinear);
     GdipSetPixelOffsetMode(g, PixelOffsetModeHalf);
@@ -7428,6 +7834,13 @@ static BOOL PreFits(const wchar_t *png, const wchar_t *stem, int *len) {        
     if (CompareStringOrdinal(png, l, stem, l, TRUE) != CSTR_EQUAL) return FALSE;
     *len = l; return TRUE;
 }
+static BOOL JsonIsCam(const wchar_t *path) {                         // в json есть ключ dkeys_camera
+    HANDLE f = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    if (f == INVALID_HANDLE_VALUE) return FALSE;
+    DWORD sz = GetFileSize(f, NULL), rd = 0; BOOL r = FALSE;
+    if (sz && sz <= 200000) { char *s = (char *)Alloc(sz + 1); ReadFile(f, s, sz, &rd, NULL); r = JFind(s, s + rd, "dkeys_camera") != NULL; Free(s); }
+    CloseHandle(f); return r;
+}
 static void ScanDir(const wchar_t *dir, int depth, const wchar_t *grp) {
     wchar_t pat[MAX_PATH]; lstrcpynW(pat, dir, MAX_PATH); Cat(pat, MAX_PATH, L"\\*");
     WIN32_FIND_DATAW fd; HANDLE h = FindFirstFileW(pat, &fd);
@@ -7437,7 +7850,8 @@ static void ScanDir(const wchar_t *dir, int depth, const wchar_t *grp) {
         wchar_t full[MAX_PATH]; lstrcpynW(full, dir, MAX_PATH); Cat(full, MAX_PATH, L"\\"); Cat(full, MAX_PATH, fd.cFileName);
         if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) { if (depth < 2) ScanDir(full, depth + 1, depth == 0 ? fd.cFileName : grp); continue; }
         int l = lstrlenW(fd.cFileName); if (l < 6 || lstrcmpiW(fd.cFileName + l - 5, L".json") || npre >= 24) continue;
-        OvPre *p = &pre[npre]; lstrcpynW(p->grp, grp, 48); lstrcpynW(p->stem, fd.cFileName, l - 4 < 64 ? l - 4 : 64); lstrcpynW(p->json, full, MAX_PATH);
+        OvPre *p = &pre[npre]; memset(p, 0, sizeof *p); lstrcpynW(p->grp, grp, 48); lstrcpynW(p->stem, fd.cFileName, l - 4 < 64 ? l - 4 : 64); lstrcpynW(p->json, full, MAX_PATH);
+        if (JsonIsCam(full)) { p->cam = TRUE; npre++; continue; }        // камера: парный png не нужен
         wchar_t pp[MAX_PATH]; lstrcpynW(pp, dir, MAX_PATH); Cat(pp, MAX_PATH, L"\\*.png");
         WIN32_FIND_DATAW f2; HANDLE h2 = FindFirstFileW(pp, &f2); int best = 0;
         if (h2 != INVALID_HANDLE_VALUE) {
@@ -7688,7 +8102,7 @@ static BOOL MkGp(void *bits, int w, int h, PixelFormat fmt, GpBitmap **bmp, GpGr
     if (!*g) return FALSE;
     GdipSetInterpolationMode(*g, InterpolationModeHighQualityBicubic); return TRUE;
 }
-struct OvOut { IMFSinkWriter *wr; HDC dc; HBITMAP hb; void *bits; GpBitmap *bmp; GpGraphics *g; int w, h; DWORD bytes; };
+struct OvOut { IMFSinkWriter *wr; HDC dc; HBITMAP hb; void *bits; GpBitmap *bmp; GpGraphics *g; int w, h, dx, dy; DWORD bytes; };
 
 static DWORD WINAPI Worker(LPVOID) {
     CoInitializeEx(NULL, COINIT_MULTITHREADED);
@@ -7709,7 +8123,7 @@ static DWORD WINAPI Worker(LPVOID) {
         }
         for (int k = 0; started && g_rOvOn && k < nov; k++) if (ov[k].c->mode & 2) {   // оверлей отдельным файлом на зелёном фоне (хромакей); при выключенном общем выключателе файлов нет
             OvOut *o = &oo[k]; float s = ov[k].c->sc / 100.f;
-            o->w = (int)(ov[k].cw * s + 0.5f) & ~1; o->h = (int)(ov[k].ch * s + 0.5f) & ~1; if (o->w < 16) o->w = 16; if (o->h < 16) o->h = 16;
+            OvDim(&ov[k], s, &o->w, &o->h, &o->dx, &o->dy); o->w &= ~1; o->h &= ~1; if (o->w < 16) o->w = 16; if (o->h < 16) o->h = 16;
             wchar_t p2[MAX_PATH]; lstrcpynW(p2, path, MAX_PATH); p2[lstrlenW(p2) - 4] = 0; Cat(p2, MAX_PATH, L"_"); Cat(p2, MAX_PATH, ov[k].pr->stem); Cat(p2, MAX_PATH, L".mp4");
             DWORD s2 = 0;
             if (SUCCEEDED(MFCreateSinkWriterFromURL(p2, NULL, NULL, &o->wr)) && AddVid(o->wr, o->w, o->h, &s2) && SUCCEEDED(o->wr->BeginWriting())
@@ -7752,7 +8166,7 @@ static DWORD WINAPI Worker(LPVOID) {
                 WriteBuf(swr, 0, bits, bytes, ts, dur);
                 for (int k = 0; k < nov; k++) if (oo[k].wr) {
                     for (DWORD *px = (DWORD *)oo[k].bits, n = (DWORD)oo[k].w * oo[k].h; n; n--) *px++ = 0xFF00FF00;     // чистый зелёный
-                    DrawOv(oo[k].g, &ov[k], 0, 0, ov[k].c->sc / 100.f, hk); GdipFlush(oo[k].g, FlushIntentionSync);
+                    DrawOv(oo[k].g, &ov[k], (float)oo[k].dx, (float)oo[k].dy, ov[k].c->sc / 100.f, hk); GdipFlush(oo[k].g, FlushIntentionSync);
                     WriteBuf(oo[k].wr, 0, oo[k].bits, oo[k].bytes, ts, dur);
                 }
                 next += interval; tn = Now();
@@ -8020,7 +8434,7 @@ static void LiveStart(void) {
     lvHit[1] = g_ioMHit[1]; lvHit[2] = g_ioMHit[2]; lvUp[1] = g_ioMUp[1]; lvUp[2] = g_ioMUp[2];
     LivePaint(); ShowWindow(lw, SW_SHOWNOACTIVATE); SetTimer(lw, 1, 15, NULL);
 }
-struct ShowW { HWND h; Ov o; HDC dc; HBITMAP hb; void *bits; GpBitmap *bmp; GpGraphics *g; int W, H, X, Y; };
+struct ShowW { HWND h; Ov o; HDC dc; HBITMAP hb; void *bits; GpBitmap *bmp; GpGraphics *g; int W, H, X, Y, dx, dy; };   // X,Y - точка привязки, dx,dy - поля камеры слева/сверху (окно больше изображения)
 static ShowW sw[NOVL]; static int nsw; static ULONG_PTR stok; static BOOL stokOn;
 static void ShowFree(void) {
     LiveStop(); DimStop();
@@ -8035,8 +8449,8 @@ static void ShowFree(void) {
 }
 static void ShowPaint(ShowW *s) {
     GdipGraphicsClear(s->g, 0);
-    DrawOv(s->g, &s->o, 0, 0, s->o.c->sc / 100.f, 0); GdipFlush(s->g, FlushIntentionSync);
-    POINT pt = {s->X, s->Y}, p0 = {0, 0}; SIZE sz = {s->W, s->H}; BLENDFUNCTION bf = {AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
+    DrawOv(s->g, &s->o, (float)s->dx, (float)s->dy, s->o.c->sc / 100.f, 0); GdipFlush(s->g, FlushIntentionSync);
+    POINT pt = {s->X - s->dx, s->Y - s->dy}, p0 = {0, 0}; SIZE sz = {s->W, s->H}; BLENDFUNCTION bf = {AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
     UpdateLayeredWindow(s->h, NULL, &pt, &sz, s->dc, &p0, 0, &bf, ULW_ALPHA);
 }
 static LRESULT CALLBACK ShowProc(HWND h, UINT m, WPARAM w, LPARAM l) {
@@ -8060,10 +8474,10 @@ static void ShowSync(void) {                                  // пересоз�
         OvCfg *c = OvCfgGet(pre[i].stem, FALSE); if (!c || c->mode != 1) continue;
         ShowW *s = &sw[nsw]; memset(s, 0, sizeof *s);
         if (!OvLoad(&pre[i], c, &s->o)) continue;
-        s->W = (int)(s->o.cw * c->sc / 100.f + 0.5f); s->H = (int)(s->o.ch * c->sc / 100.f + 0.5f); if (s->W < 8) s->W = 8; if (s->H < 8) s->H = 8;
+        OvDim(&s->o, c->sc / 100.f, &s->W, &s->H, &s->dx, &s->dy); if (s->W < 8) s->W = 8; if (s->H < 8) s->H = 8;
         s->X = r.left + MulDiv(r.right - r.left, c->x, 1000); s->Y = r.top + MulDiv(r.bottom - r.top, c->y, 1000);
         if (!MkDib(sd, s->W, s->H, &s->dc, &s->hb, &s->bits) || !MkGp(s->bits, s->W, s->H, PixelFormat32bppPARGB, &s->bmp, &s->g)) { nsw++; continue; }
-        s->h = CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, L"DKRecShow", L"", WS_POPUP, s->X, s->Y, s->W, s->H, NULL, NULL, g_inst, NULL);
+        s->h = CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, L"DKRecShow", L"", WS_POPUP, s->X - s->dx, s->Y - s->dy, s->W, s->H, NULL, NULL, g_inst, NULL);
         nsw++;
         if (!s->h) continue;
         SetWindowDisplayAffinity(s->h, 0x11);                  // WDA_EXCLUDEFROMCAPTURE: экранная копия в видео не попадает
@@ -8072,15 +8486,15 @@ static void ShowSync(void) {                                  // пересоз�
     ReleaseDC(NULL, sd);
 }
 /* --- настройка положения и масштаба: все включённые оверлеи сразу, у каждого своё окно; тянуть - перенос, углы / колесо - масштаб --- */
-struct OvWin { HWND h; Ov o; OvCfg *c; int x, y; float sc; };
-static OvWin ocw[NOVL]; static int ncw; static RECT ocr; static ULONG_PTR otok; static int ocorner; static POINT odn; static RECT orc0;
+struct OvWin { HWND h; Ov o; OvCfg *c; int x, y; float sc; };         // x,y - левый верхний угол окна (у камеры окно шире изображения на поля под рамку и тень)
+static OvWin ocw[NOVL]; static int ncw; static RECT ocr; static ULONG_PTR otok; static int ocorner; static POINT odn; static RECT orc0, oirc;
 static void OvPaint(int i) {
     OvWin *z = &ocw[i];
-    int W = (int)(z->o.cw * z->sc + 0.5f), H = (int)(z->o.ch * z->sc + 0.5f); if (W < 40) W = 40; if (H < 40) H = 40;
+    int W, H, dx, dy; OvDim(&z->o, z->sc, &W, &H, &dx, &dy); if (W < 40) W = 40; if (H < 40) H = 40;
     HDC sd = GetDC(NULL), md = NULL; HBITMAP hb = NULL; void *bits = NULL; GpBitmap *bmp = NULL; GpGraphics *g = NULL;
     if (MkDib(sd, W, H, &md, &hb, &bits) && MkGp(bits, W, H, PixelFormat32bppPARGB, &bmp, &g)) {
         GdipGraphicsClear(g, 0x70101820);                                    // полупрозрачная подложка: за неё можно схватить
-        DrawOv(g, &z->o, 0, 0, z->sc, 2);                                    // все клавиши показаны нажатыми - видна вся раскладка
+        DrawOv(g, &z->o, (float)dx, (float)dy, z->sc, 2);                                    // все клавиши показаны нажатыми - видна вся раскладка
         GpPen *pen = NULL; GpSolidFill *br = NULL, *tb = NULL, *lb = NULL;
         GdipCreatePen1(z->c->mode == 2 ? 0xFF34C759 : 0xFFFFFFFF, 2, UnitPixel, &pen); GdipCreateSolidFill(0xFFFF3B30, &br);
         GdipDrawRectangleI(g, pen, 1, 1, W - 3, H - 3);
@@ -8109,7 +8523,8 @@ static void OvSave(void) {
     int W = ocr.right - ocr.left, H = ocr.bottom - ocr.top; if (W < 1 || H < 1) return;
     for (int i = 0; i < ncw; i++) {
         OvWin *z = &ocw[i];
-        z->c->x = MulDiv(z->x - ocr.left, 1000, W); z->c->y = MulDiv(z->y - ocr.top, 1000, H); z->c->sc = (int)(z->sc * 100 + 0.5f);
+        int fw, fh, dx, dy; OvDim(&z->o, z->sc, &fw, &fh, &dx, &dy);       // в ini - точка привязки (само изображение), без полей
+        z->c->x = MulDiv(z->x + dx - ocr.left, 1000, W); z->c->y = MulDiv(z->y + dy - ocr.top, 1000, H); z->c->sc = (int)(z->sc * 100 + 0.5f);
         OvCfgSave(z->c);
         OvPos *p = OvPosGet(z->c->stem, ocKey, TRUE);                       // и для этого монитора отдельно
         if (p) { p->x = z->c->x; p->y = z->c->y; p->sc = z->c->sc; wchar_t kk[100], vv[48]; wsprintfW(kk, L"%s|%s", z->c->stem, ocKey); wsprintfW(vv, L"%d,%d,%d", p->x, p->y, p->sc); IniSet(L"OverlayPos", kk, vv); }
@@ -8132,7 +8547,9 @@ static LRESULT CALLBACK OvProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         ocorner = 0;
         if (x < 16 && y < 16) ocorner = 1; else if (x > W - 16 && y < 16) ocorner = 2; else if (x < 16 && y > H - 16) ocorner = 3; else if (x > W - 16 && y > H - 16) ocorner = 4;
         SetWindowPos(h, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);     // выбранный оверлей наверх - видно, что кого перекрывает
-        GetCursorPos(&odn); GetWindowRect(h, &orc0); SetCapture(h); return 0;
+        GetCursorPos(&odn); GetWindowRect(h, &orc0); oirc = orc0;
+        if (z->o.cam) { int fw, fh, dx, dy; OvDim(&z->o, z->sc, &fw, &fh, &dx, &dy); oirc.left = orc0.left + dx; oirc.top = orc0.top + dy; oirc.right = oirc.left + (int)(z->o.cw * z->sc + 0.5f); oirc.bottom = oirc.top + (int)(z->o.ch * z->sc + 0.5f); }   // масштаб - по самому изображению, без полей
+        SetCapture(h); return 0;
     }
     case WM_MOUSEMOVE:
         if (GetCapture() == h) {
@@ -8140,12 +8557,12 @@ static LRESULT CALLBACK OvProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             if (!ocorner) { z->x = orc0.left + p.x - odn.x; z->y = orc0.top + p.y - odn.y; SetWindowPos(h, NULL, z->x, z->y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE); }
             else {
                 BOOL lf = ocorner == 1 || ocorner == 3, tp = ocorner == 1 || ocorner == 2;
-                int ax = lf ? orc0.right : orc0.left, ay = tp ? orc0.bottom : orc0.top;
+                int ax = lf ? oirc.right : oirc.left, ay = tp ? oirc.bottom : oirc.top;
                 int dx = p.x > ax ? p.x - ax : ax - p.x, dy = p.y > ay ? p.y - ay : ay - p.y;
                 float s1 = (float)dx / z->o.cw, s2 = (float)dy / z->o.ch, s = s1 > s2 ? s1 : s2;
                 if (s < 0.2f) s = 0.2f; if (s > 6.f) s = 6.f;
-                z->sc = s; int W = (int)(z->o.cw * s + 0.5f), H = (int)(z->o.ch * s + 0.5f);
-                z->x = lf ? ax - W : ax; z->y = tp ? ay - H : ay; OvPaint(i);
+                z->sc = s; int W = (int)(z->o.cw * s + 0.5f), H = (int)(z->o.ch * s + 0.5f), fw, fh, px, py; OvDim(&z->o, s, &fw, &fh, &px, &py);
+                z->x = (lf ? ax - W : ax) - px; z->y = (tp ? ay - H : ay) - py; OvPaint(i);
             }
         }
         return 0;
@@ -8153,7 +8570,9 @@ static LRESULT CALLBACK OvProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_MOUSEWHEEL: {                                                     // колесо приходит окну в фокусе - берём то, что под курсором
         POINT p; GetCursorPos(&p); HWND uh = WindowFromPoint(p); int j = i;
         for (int k = 0; k < ncw; k++) if (ocw[k].h == uh) j = k;
-        OvWin *q = &ocw[j]; q->sc *= (short)HIWORD(w) > 0 ? 1.05f : 1.f / 1.05f; if (q->sc < 0.2f) q->sc = 0.2f; if (q->sc > 6.f) q->sc = 6.f; OvPaint(j); return 0;
+        OvWin *q = &ocw[j]; int fw, fh, dx, dy; OvDim(&q->o, q->sc, &fw, &fh, &dx, &dy); int ax = q->x + dx, ay = q->y + dy;    // точка привязки остаётся на месте
+        q->sc *= (short)HIWORD(w) > 0 ? 1.05f : 1.f / 1.05f; if (q->sc < 0.2f) q->sc = 0.2f; if (q->sc > 6.f) q->sc = 6.f;
+        OvDim(&q->o, q->sc, &fw, &fh, &dx, &dy); q->x = ax - dx; q->y = ay - dy; OvPaint(j); return 0;
     }
     case WM_MBUTTONUP: OvSave(); OvClose(); return 0;                    // готово - средняя кнопка (или Enter)
     case WM_KEYDOWN: if (w == VK_RETURN) { OvSave(); OvClose(); } else if (w == VK_ESCAPE) OvClose(); return 0;
@@ -8171,7 +8590,7 @@ static void OvConfig(void) {
         OvCfg *c = OvCfgGet(pre[i].stem, FALSE); if (!c || !c->mode) continue;
         OvWin *z = &ocw[ncw];
         if (!OvLoad(&pre[i], c, &z->o)) continue;
-        z->c = c; z->sc = c->sc / 100.f; z->x = ocr.left + MulDiv(ocr.right - ocr.left, c->x, 1000); z->y = ocr.top + MulDiv(ocr.bottom - ocr.top, c->y, 1000);
+        z->c = c; z->sc = c->sc / 100.f; { int fw, fh, dx, dy; OvDim(&z->o, z->sc, &fw, &fh, &dx, &dy); z->x = ocr.left + MulDiv(ocr.right - ocr.left, c->x, 1000) - dx; z->y = ocr.top + MulDiv(ocr.bottom - ocr.top, c->y, 1000) - dy; }
         z->h = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW, L"DKRecOv", L"", WS_POPUP, z->x, z->y, 100, 100, NULL, NULL, g_inst, NULL);
         if (!z->h) { OvFree(&z->o); continue; }
         SetWindowLongPtrW(z->h, GWLP_USERDATA, ncw + 1); ncw++;
@@ -8599,6 +9018,7 @@ static HMENU OvMenu(void) {
             const wchar_t *nm[3] = {Tr(L_REC_OV_OFF), Tr(L_REC_OV_VID), Tr(L_REC_OV_FILE)};
             for (int j = 0; j < 3; j++) AppendMenuW(s, MF_STRING | (md == j ? MF_CHECKED : 0), 300 + i * 8 + j, nm[j]);
             wchar_t e[140]; int o = 0; for (int j = 0; pre[i].stem[j] && o < 130; j++) { if (pre[i].stem[j] == L'&') e[o++] = L'&'; e[o++] = pre[i].stem[j]; } e[o] = 0;
+            if (pre[i].cam) { for (const wchar_t *t = Tr(L_REC_OV_CAM); *t && o < 134; t++) e[o++] = *t; e[o] = 0; }   // пометка «камера»
             if (md) { e[o++] = L' '; e[o++] = 0x2713; e[o] = 0; }               // галочка у включённых
             AppendMenuW(gm, MF_POPUP, (UINT_PTR)s, e);
         }
@@ -10616,10 +11036,10 @@ static BOOL Feed(const BYTE *p1, int n1, const BYTE *p2, int n2, LONGLONG t100) 
 }
 
 /* ---- сеть ---- */
-static BOOL AdbForward(void) {                                                       // adb forward tcp:порт tcp:порт (без окна)
-    wchar_t cmd[420]; int n = wsprintfW(cmd, L"\"%s\"", g_phAdb);
+static BOOL AdbRun(const wchar_t *args, const wchar_t *what) {                       // adb [-s серийный] <args> (без окна), ждёт до 20 с
+    wchar_t cmd[520]; int n = wsprintfW(cmd, L"\"%s\"", g_phAdb);
     if (g_phSerial[0]) n += wsprintfW(cmd + n, L" -s %s", g_phSerial);
-    wsprintfW(cmd + n, L" forward tcp:%d tcp:%d", g_phPort, g_phPort);
+    wsprintfW(cmd + n, L" %s", args);
     STARTUPINFOW si; memset(&si, 0, sizeof si); si.cb = sizeof si; si.dwFlags = STARTF_USESHOWWINDOW; si.wShowWindow = SW_HIDE;
     PROCESS_INFORMATION pi;
     if (!CreateProcessW(NULL, cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) { Log(L"Phone: adb не запустился (%u)", GetLastError()); return FALSE; }
@@ -10628,8 +11048,15 @@ static BOOL AdbForward(void) {                                                  
     for (int i = 0; i < 400 && Alive(); i++) if (WaitForSingleObject(pi.hProcess, 50) == WAIT_OBJECT_0) { GetExitCodeProcess(pi.hProcess, &rc); done = TRUE; break; }
     if (!done) TerminateProcess(pi.hProcess, 1);                                       // свой дочерний процесс (по дескриптору)
     CloseHandle(pi.hProcess);
-    Log(L"Phone: adb forward -> %d", (int)rc);
+    Log(L"Phone: adb %s -> %d", what, (int)rc);
     return done && rc == 0;
+}
+static BOOL AdbForward(void) {                                                       // adb forward tcp:порт tcp:порт
+    wchar_t a[64]; wsprintfW(a, L"forward tcp:%d tcp:%d", g_phPort, g_phPort);
+    return AdbRun(a, L"forward");
+}
+static void AdbWake(void) {                                                          // телефон без клиентов усыпляет камеру, а EMUI замораживает его процесс: loopback его не будит, broadcast будит
+    AdbRun(L"shell am broadcast -n com.dukered.webcam/.WakeReceiver", L"wake");
 }
 static SOCKET sk = INVALID_SOCKET; static LONG sentV;
 static void PollVert(void) {                                                         // галочка «Вертикально» сменилась - сразу новая команда холста
@@ -10637,35 +11064,131 @@ static void PollVert(void) {                                                    
     if (shm && shm->camH > shm->camW) v = 1;                                          // вертикальный тип камеры (1080x1920, 720x1280): холст 9:16 независимо от галочки
     if (v != sentV) { BYTE c = v ? 0x03 : 0x02; if (send(sk, (const char *)&c, 1, 0) == 1) sentV = v; }
 }
+static DWORD lastRx; static BOOL viaWifi, waitHdr;                                            // viaWifi: по Wi-Fi телефон, замолчавший > 4 с, считаем пропавшим (TCP сам заметит через минуты)
 static int RecvAll(BYTE *p, int n) {                                                 // 1 - получили, 0 - отменено (камеру закрыли и т.п.), -1 - соединение закрыто
     int got = 0;
     while (got < n) {
         int r = recv(sk, (char *)p + got, n - got, 0);
-        if (r > 0) { got += r; continue; }
+        if (r > 0) { got += r; lastRx = GetTickCount(); continue; }
         if (r == 0 || WSAGetLastError() != WSAETIMEDOUT) return -1;
         if (!Alive()) return 0;
+        if ((viaWifi && GetTickCount() - lastRx > 4000) || (waitHdr && GetTickCount() - lastRx > 3000)) return -1;   // заголовка нет 3 с (телефон заморожен/завис) - переподключиться с новым будильником
         PollVert();
     }
     return 1;
 }
 static BYTE *pkt; static BYTE prm[2048]; static int prmN; static int fails;
 
+/* ---- Wi-Fi: поиск телефона (UDP WCAM? на 28702 -> WCAM! + порт + имя) и проверка PIN (WAUT + nonce -> HMAC-SHA256(PIN, nonce)), см. docs\protocol.md проекта WebCam ---- */
+struct PhFound { DWORD ip; int port; wchar_t name[48]; };
+static int Discover(PhFound *out, int max) {                                         // ждёт ~1.2 с; в вызывающем потоке нужен WSAStartup
+    int n = 0;
+    SOCKET u = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (u == INVALID_SOCKET) return 0;
+    BOOL on = TRUE; setsockopt(u, SOL_SOCKET, SO_BROADCAST, (const char *)&on, sizeof on);
+    DWORD to = 150; setsockopt(u, SOL_SOCKET, SO_RCVTIMEO, (const char *)&to, sizeof to);
+    DWORD targets[17]; int nt = 0; targets[nt++] = 0xFFFFFFFF;
+    BYTE ib[4096]; DWORD got = 0;
+    if (WSAIoctl(u, SIO_GET_INTERFACE_LIST, NULL, 0, ib, sizeof ib, &got, NULL, NULL) == 0) {   // ещё подсетевые широковещательные адреса: общий 255.255.255.255 уходит только с одного интерфейса (может быть VPN)
+        INTERFACE_INFO *ii = (INTERFACE_INFO *)ib;
+        for (DWORD i = 0; i < got / sizeof(INTERFACE_INFO) && nt < 16; i++) {
+            if (!(ii[i].iiFlags & IFF_UP) || (ii[i].iiFlags & IFF_LOOPBACK) || ii[i].iiAddress.AddressIn.sin_family != AF_INET) continue;
+            DWORD ad = ii[i].iiAddress.AddressIn.sin_addr.s_addr, mk = ii[i].iiNetmask.AddressIn.sin_addr.s_addr;
+            if (ad) targets[nt++] = ad | ~mk;
+        }
+    }
+    for (int i = 0; i < nt; i++) {
+        sockaddr_in a; memset(&a, 0, sizeof a); a.sin_family = AF_INET; a.sin_port = htons(28702); a.sin_addr.s_addr = targets[i];
+        sendto(u, "WCAM?", 5, 0, (sockaddr *)&a, sizeof a);
+    }
+    for (DWORD t0 = GetTickCount(); GetTickCount() - t0 < 1200 && n < max;) {
+        BYTE b[160]; sockaddr_in from; int fl = sizeof from;
+        int r = recvfrom(u, (char *)b, sizeof b, 0, (sockaddr *)&from, &fl);
+        if (r < 7 || memcmp(b, "WCAM!", 5)) continue;
+        BOOL dup = FALSE; for (int i = 0; i < n; i++) if (out[i].ip == from.sin_addr.s_addr) dup = TRUE;
+        if (dup) continue;
+        out[n].ip = from.sin_addr.s_addr; out[n].port = b[5] << 8 | b[6];
+        int k = MultiByteToWideChar(CP_UTF8, 0, (const char *)b + 7, r - 7, out[n].name, 47); out[n].name[k > 0 ? k : 0] = 0;
+        n++;
+    }
+    closesocket(u);
+    return n;
+}
+static void IpText(DWORD ip, wchar_t *t) { wsprintfW(t, L"%u.%u.%u.%u", ip & 255, (ip >> 8) & 255, (ip >> 16) & 255, ip >> 24); }
+static BOOL HmacPin(const BYTE *nonce, BYTE *mac) {                                  // HMAC-SHA256, ключ - PIN в ASCII
+    BYTE key[16]; int kn = 0; for (; g_phPin[kn] && kn < 16; kn++) key[kn] = (BYTE)g_phPin[kn];
+    BCRYPT_ALG_HANDLE h = NULL; BOOL ok = FALSE;
+    if (BCryptOpenAlgorithmProvider(&h, BCRYPT_SHA256_ALGORITHM, NULL, BCRYPT_ALG_HANDLE_HMAC_FLAG) == 0) {
+        ok = BCryptHash(h, key, kn, (PUCHAR)nonce, 16, mac, 32) == 0;
+        BCryptCloseAlgorithmProvider(h, 0);
+    }
+    return ok;
+}
+static BOOL ConnectTo(DWORD ip, int port) {                                          // sk: TCP-сокет, соединение не дольше ~3 с (по Wi-Fi телефона может не быть), опрос Alive
+    sk = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (sk == INVALID_SOCKET) return FALSE;
+    DWORD to = 300; setsockopt(sk, SOL_SOCKET, SO_RCVTIMEO, (const char *)&to, sizeof to);
+    BOOL nd = TRUE; setsockopt(sk, IPPROTO_TCP, TCP_NODELAY, (const char *)&nd, sizeof nd);
+    sockaddr_in a; memset(&a, 0, sizeof a); a.sin_family = AF_INET; a.sin_port = htons((u_short)port); a.sin_addr.s_addr = ip;
+    u_long nb = 1; ioctlsocket(sk, FIONBIO, &nb);
+    BOOL ok = FALSE;
+    if (connect(sk, (sockaddr *)&a, sizeof a) == 0) ok = TRUE;
+    else if (WSAGetLastError() == WSAEWOULDBLOCK) {
+        for (int i = 0; i < 30 && Alive(); i++) {
+            fd_set w, e; FD_ZERO(&w); FD_ZERO(&e); FD_SET(sk, &w); FD_SET(sk, &e); timeval tv = {0, 100000};
+            int r = select(0, NULL, &w, &e, &tv);
+            if (r > 0) { ok = FD_ISSET(sk, &w) != 0; break; }
+        }
+    }
+    nb = 0; ioctlsocket(sk, FIONBIO, &nb);
+    if (!ok) { closesocket(sk); sk = INVALID_SOCKET; }
+    return ok;
+}
+static volatile LONG stVia;                                                          // 0 USB, 1 Wi-Fi (для статуса); stViaTxt - «Wi-Fi 192.168.1.8»
+static wchar_t stViaTxt[40], badPin[16];
+static DWORD wfIp; static int wfPort;                                                // найденный поиском телефон (кэш; сбрасывается при неудаче)
+static DWORD WifiHost(int *port) {                                                   // IP телефона: Host из ini, иначе поиск
+    *port = g_phPort;
+    if (g_phHost[0]) {
+        char h[64]; WideCharToMultiByte(CP_ACP, 0, g_phHost, -1, h, 64, NULL, NULL);
+        IN_ADDR ia; return InetPtonA(AF_INET, h, &ia) == 1 ? ia.S_un.S_addr : 0;
+    }
+    if (!wfIp) { PhFound f[4]; if (Discover(f, 4) > 0) { wfIp = f[0].ip; wfPort = f[0].port; } }
+    if (wfIp) *port = wfPort;
+    return wfIp;
+}
+
 static BOOL Session(void) {                                                          // одно подключение к телефону; TRUE - кадры шли
     static BOOL fwdOk;
     stSt = 2;
-    BOOL got = FALSE;
-    if (!fwdOk) { if (!AdbForward()) { SleepA(3000); return FALSE; } fwdOk = TRUE; }
-    sk = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    if (sk == INVALID_SOCKET) { SleepA(1000); return FALSE; }
-    sockaddr_in a; memset(&a, 0, sizeof a); a.sin_family = AF_INET; a.sin_port = htons((u_short)g_phPort); a.sin_addr.s_addr = 0x0100007F;
-    DWORD to = 300; setsockopt(sk, SOL_SOCKET, SO_RCVTIMEO, (const char *)&to, sizeof to);
-    BOOL nd = TRUE; setsockopt(sk, IPPROTO_TCP, TCP_NODELAY, (const char *)&nd, sizeof nd);
-    if (connect(sk, (sockaddr *)&a, sizeof a) != 0) { fwdOk = FALSE; goto done; }
-    sentV = -1; PollVert();                                                          // команда холста сразу после подключения
+    BOOL got = FALSE; LONG mode = g_phMode; BOOL wifi = FALSE;
+    viaWifi = FALSE; lastRx = GetTickCount();
+    if (mode != 1) {                                                                  // USB: adb forward + localhost
+        BOOL fw = fwdOk || AdbForward(); fwdOk = fw;
+        if (fw) AdbWake();
+        if (fw && !ConnectTo(0x0100007F, g_phPort)) fwdOk = FALSE;
+        if (sk == INVALID_SOCKET && mode == 0) { if (!fw) SleepA(3000); return FALSE; }
+    }
+    if (sk == INVALID_SOCKET) {                                                       // Wi-Fi (режим wifi, или авто, когда по USB телефона нет)
+        if (!g_phPin[0] || !lstrcmpW(badPin, g_phPin)) { stSt = 4; SleepA(1000); return FALSE; }   // PIN нет или он уже отвергнут: ждём, пока его не поменяют (иначе телефон заблокирует Wi-Fi на минуту)
+        int port; DWORD ip = WifiHost(&port);
+        if (!ip) { SleepA(2000); return FALSE; }
+        if (!ConnectTo(ip, port)) { wfIp = 0; return FALSE; }
+        wifi = TRUE; viaWifi = TRUE; lastRx = GetTickCount();
+        wchar_t ipt[20]; IpText(ip, ipt); wsprintfW(stViaTxt, L"Wi-Fi %s", ipt);
+        BYTE ch[20], mac[32];
+        if (RecvAll(ch, 20) != 1 || memcmp(ch, "WAUT", 4)) { Log(L"Phone: Wi-Fi: нет запроса PIN (в приложении выключен Wi-Fi?)"); goto done; }
+        if (!HmacPin(ch + 4, mac) || send(sk, (const char *)mac, 32, 0) != 32) goto done;
+    } else lstrcpyW(stViaTxt, L"USB");
+    stVia = wifi;
+    sentV = -1; PollVert();                                                          // команда холста сразу после подключения (по Wi-Fi - после проверки PIN)
     {
-        BYTE hd[24]; int r = RecvAll(hd, 24);
-        if (r != 1) { if (r < 0) fwdOk = FALSE; goto done; }
-        if (hd[0] != 'W' || hd[1] != 'C' || hd[2] != 'A' || hd[3] != 'M' || (hd[4] << 8 | hd[5]) != 2 || (hd[6] << 8 | hd[7]) != 1) { Log(L"Phone: чужой заголовок"); fwdOk = FALSE; goto done; }
+        BYTE hd[24]; lastRx = GetTickCount(); waitHdr = !wifi; int r = RecvAll(hd, 24); waitHdr = FALSE;
+        if (r != 1) {
+            if (r < 0) { fwdOk = FALSE; if (wifi) { lstrcpynW(badPin, g_phPin, 16); wfIp = 0; Log(L"Phone: Wi-Fi: PIN отвергнут"); } }
+            goto done;
+        }
+        if (hd[0] != 'W' || hd[1] != 'C' || hd[2] != 'A' || hd[3] != 'M' || (hd[4] << 8 | hd[5]) != (wifi ? 3 : 2) || (hd[6] << 8 | hd[7]) != 1) { Log(L"Phone: чужой заголовок"); fwdOk = FALSE; goto done; }
         int w = (int)Be32(hd + 8), h = (int)Be32(hd + 12);
         if (w < 64 || h < 64 || w > 4096 || h > 4096) goto done;
         Log(L"Phone: сеанс %dx%d, %d fps", w, h, (int)Be32(hd + 16));
@@ -10825,7 +11348,9 @@ static void Fill(HMENU m) {                                                     
     if (c == 2) lstrcpynW(t, Tr(L_PH_STREG), 120);
     else if (c == 3) wsprintfW(t, Tr(L_PH_STERR), (UINT)cErr);
     else if (c == 4) lstrcpynW(t, Tr(L_PH_STWIN), 120);
-    else if (s == 3) wsprintfW(t, Tr(L_PH_ST3), (int)stW, (int)stH, (int)stFps); else lstrcpynW(t, Tr(s == 0 ? L_PH_ST0 : s == 1 ? L_PH_ST1 : L_PH_ST2), 120);
+    else if (s == 3) wsprintfW(t, Tr(L_PH_ST3), stViaTxt, (int)stW, (int)stH, (int)stFps);
+    else if (s == 4) lstrcpynW(t, Tr(L_PH_STPIN), 120);
+    else lstrcpynW(t, Tr(s == 0 ? L_PH_ST0 : s == 1 ? L_PH_ST1 : L_PH_ST2), 120);
     AppendMenuW(m, MF_STRING | MF_GRAYED, 781, t);
     if (s != 0 && shm && shm->camW && shm->camH) { wsprintfW(t, Tr(L_PH_CAM), (int)shm->camW, (int)shm->camH); AppendMenuW(m, MF_STRING | MF_GRAYED, 784, t); }
     if (c != 2 && c != 3 && c != 4 && s == 3 && shm && shm->decAvg10) {                // замер задержки: приём -> публикация (DKeys) и возраст кадра при выдаче (DLL)
@@ -10834,9 +11359,48 @@ static void Fill(HMENU m) {                                                     
         AppendMenuW(m, MF_STRING | MF_GRAYED, 783, t);
     }
     if (c == 2 || c == 3) AppendMenuW(m, MF_STRING | (regBusy ? MF_GRAYED : 0), 782, Tr(L_PH_REG));
+    AppendMenuW(m, MF_SEPARATOR, 0, NULL);
+    int first = GetMenuItemCount(m);
+    AppendMenuW(m, MF_STRING, 785, Tr(L_PH_MUSB)); AppendMenuW(m, MF_STRING, 786, Tr(L_PH_MWIFI)); AppendMenuW(m, MF_STRING, 787, Tr(L_PH_MAUTO));
+    CheckMenuRadioItem(m, first, first + 2, first + (g_phMode == 1 ? 1 : g_phMode == 2 ? 2 : 0), MF_BYPOSITION);
+    AppendMenuW(m, MF_STRING, 788, Tr(L_PH_FIND)); AppendMenuW(m, MF_STRING, 789, Tr(L_PH_PIN));
+}
+static void ModeSet(int v) {
+    InterlockedExchange(&g_phMode, v); IniSet(L"Phone", L"Mode", v == 1 ? L"wifi" : v == 2 ? L"auto" : L"usb"); Log(L"Phone: режим подключения = %d", v);
+    if (v != 0) badPin[0] = 0;                                                         // выбор режима - явная просьба попробовать ещё раз
+}
+static void FindCmd(void) {                                                           // «Найти телефон по Wi-Fi…»: ~1.2 с в потоке окна, при нескольких - выбор из меню
+    WSADATA wd; if (WSAStartup(MAKEWORD(2, 2), &wd)) return;
+    HCURSOR old = SetCursor(LoadCursorW(NULL, IDC_WAIT));
+    PhFound f[8]; int n = Discover(f, 8);
+    SetCursor(old); WSACleanup();
+    if (!n) { Toast(Tr(L_PH_NOFIND)); return; }
+    int pick = 0;
+    if (n > 1) {
+        HMENU pm = CreatePopupMenu();
+        for (int i = 0; i < n; i++) { wchar_t ip[20], t[100]; IpText(f[i].ip, ip); wsprintfW(t, L"%s  (%s)", f[i].name, ip); AppendMenuW(pm, MF_STRING, 1 + i, t); }
+        POINT pt; GetCursorPos(&pt); SetForegroundWindow(g_hwnd);
+        pick = (int)TrackPopupMenu(pm, TPM_RETURNCMD | TPM_NONOTIFY, pt.x, pt.y, 0, g_hwnd, NULL);
+        DestroyMenu(pm);
+        if (pick < 1) return;
+        pick--;
+    }
+    wchar_t ip[20], t[120]; IpText(f[pick].ip, ip);
+    lstrcpynW(g_phHost, ip, 64); IniSet(L"Phone", L"Host", ip); wfIp = 0;
+    wsprintfW(t, Tr(L_PH_FOUND), f[pick].name, ip); Toast(t);
+}
+static void PinCmd(void) {                                                            // «PIN…»: однострочный диалог DKeys
+    g_edLine = TRUE; wchar_t *s = EditDialog(Tr(L_PH_PINT), g_phPin); g_edLine = FALSE;
+    if (!s) return;
+    wchar_t p[16]; int n = 0; for (const wchar_t *q = s; *q && n < 15; q++) if (*q > L' ' && *q < 127) p[n++] = *q;   // только печатные ASCII: ключ HMAC - байты PIN
+    p[n] = 0; Free(s);
+    lstrcpynW(g_phPin, p, 16); IniSet(L"Phone", L"Pin", p); badPin[0] = 0;
 }
 static void Cmd(int c) {
     if (c == 780) { LONG v = !g_phVert; InterlockedExchange(&g_phVert, v); IniSet(L"Phone", L"Vertical", v ? L"1" : L"0"); Log(L"Phone: вертикально = %d", (int)v); }
+    else if (c >= 785 && c <= 787) ModeSet(c - 785);
+    else if (c == 788) FindCmd();
+    else if (c == 789) PinCmd();
     else if (c == 782 && !InterlockedExchange(&regBusy, 1)) {
         HANDLE h = CreateThread(NULL, 0, RegThread, NULL, 0, NULL);
         if (h) CloseHandle(h); else regBusy = 0;
