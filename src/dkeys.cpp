@@ -459,6 +459,7 @@ X(L_CC_NOMASK, "cc.nomask", L"(нет)") \
 X(L_CC_SAVE, "cc.save", L"Сохранить") \
 X(L_CC_SAVEAS, "cc.saveas", L"Сохранить как…") \
 X(L_CC_CLOSE, "cc.close", L"Закрыть") \
+X(L_CC_RESETALL, "cc.resetall", L"Сбросить всё") \
 X(L_CC_SAVED, "cc.saved", L"Сохранено: %s") \
 X(L_CC_FAIL, "cc.fail", L"Не удалось сохранить") \
 X(L_CC_ASKSAVE, "cc.asksave", L"Сохранить изменения пресета?") \
@@ -9638,6 +9639,16 @@ static void Reset(int k) {                                              // дв�
     if (fl[k].cr >= 0) cam.crop[fl[k].cr] = fl[k].def; else *Ptr(k) = fl[k].def;
     Sync(k); dirty = TRUE; if (k < 2) Reacq();
 }
+static void ResetAll(void) {                                            // все параметры - по умолчанию (камера и разрешение остаются)
+    OvCam d; memset(&d, 0, sizeof d);
+    d.w = 320; d.h = 240; d.gam = 100; d.chKey = -1; d.chTol = 30; d.chSoft = 10; d.bcol = 0xFFFFFF; d.bop = 100; d.shOp = 40; d.opacity = 100; d.zoom = 100;
+    lstrcpyW(d.dev, cam.dev); d.resW = cam.resW; d.resH = cam.resH; d.src = cam.src;
+    cam = d; Reacq(); CamInvalidate(pr.stem);
+    for (int k = 0; k < NF; k++) Sync(k);
+    SendDlgItemMessageW(w, 300, BM_SETCHECK, BST_UNCHECKED, 0); SendDlgItemMessageW(w, 301, BM_SETCHECK, BST_UNCHECKED, 0); SendDlgItemMessageW(w, 302, BM_SETCHECK, BST_UNCHECKED, 0);
+    SendDlgItemMessageW(w, 312, CB_SETCURSEL, 0, 0); SendDlgItemMessageW(w, 313, CB_SETCURSEL, 0, 0);
+    SetDlgItemTextW(w, 400, Tr(L_CC_NOMASK)); dirty = TRUE; InvalidateRect(w, NULL, FALSE);
+}
 static WNDPROC tbProc;
 static LRESULT CALLBACK TbSub(HWND h, UINT m, WPARAM wp, LPARAM lp) {
     static DWORD lt; static HWND lh;
@@ -9757,6 +9768,7 @@ static LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
         else if (id == 322) { cam.mask[0] = 0; CamInvalidate(pr.stem); SetDlgItemTextW(h, 400, Tr(L_CC_NOMASK)); }
         else if (id == 330) { if (Save(pr.json)) { dirty = FALSE; wsprintfW(t, Tr(L_CC_SAVED), name); Toast(t); ShowSync(); } else Toast(Tr(L_CC_FAIL)); return 0; }
         else if (id == 331) { SaveAs(); return 0; }
+        else if (id == 333) { ResetAll(); return 0; }
         else if (id == 332) { SendMessageW(h, WM_CLOSE, 0, 0); return 0; }
         else if (nf == CBN_SELCHANGE && id >= 310 && id <= 313) {
             int sel = (int)SendDlgItemMessageW(h, id, CB_GETCURSEL, 0, 0); if (sel < 0) return 0;
@@ -9847,6 +9859,7 @@ static void Open(int i) {
     Ctl(L"BUTTON", Tr(L_CC_SAVE), BS_DEFPUSHBUTTON | WS_TABSTOP, XA, 476, 110, 28, 330);
     Ctl(L"BUTTON", Tr(L_CC_SAVEAS), BS_PUSHBUTTON | WS_TABSTOP, XA + 115, 476, 140, 28, 331);
     Ctl(L"BUTTON", Tr(L_CC_CLOSE), BS_PUSHBUTTON | WS_TABSTOP, XA + 260, 476, 100, 28, 332);
+    Ctl(L"BUTTON", Tr(L_CC_RESETALL), BS_PUSHBUTTON | WS_TABSTOP, 1120 - 140, 476, 140, 28, 333);
     lstrcpynW(ccLiveStem, src->stem, 64); ccLiveOn = TRUE;
     OvConfig(src->stem);                                                 // заодно режим перемещения оверлеев: сразу собрать композицию
     SetTimer(w, 1, 40, NULL);
