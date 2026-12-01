@@ -106,7 +106,7 @@ enum { A_NONE, ACTION_LIST(ACT_ID) A_COUNT };
 #undef ACT_ID
 enum { PM_BUF, PM_HIST, PM_LAUNCH, PM_SCRIPTS, PM_RECORDS, PM_COUNT };   // режимы окна; новый режим - перед PM_COUNT и имя вкладки в kModeTab
 enum {
-    WM_APP_HOT = WM_APP + 1, WM_APP_KEY, WM_APP_CLOSE, WM_APP_PCLICK, WM_APP_PTAB, WM_APP_PIMG, WM_APP_MACRO, WM_APP_DPY, WM_APP_SPEC, WM_TRAY, WM_APP_RENDERED, WM_APP_VCMD, WM_APP_SYNC, WM_APP_SETUP, WM_APP_CALHOOK, WM_APP_SCHSTOP, WM_APP_FG,
+    WM_APP_HOT = WM_APP + 1, WM_APP_KEY, WM_APP_CLOSE, WM_APP_PCLICK, WM_APP_PTAB, WM_APP_PIMG, WM_APP_MACRO, WM_APP_DPY, WM_APP_SPEC, WM_TRAY, WM_APP_RENDERED, WM_APP_VCMD, WM_APP_SYNC, WM_APP_SETUP, WM_APP_CALHOOK, WM_APP_SCHSTOP, WM_APP_FG, WM_APP_TMCLICK,
     TM_MOUSE = WM_APP + 20, TM_REHOOK
 };
 #define TID_RESTORE 1
@@ -201,6 +201,7 @@ static int g_tmFav[10], g_tmNFav;                                               
 static int g_tmAlpha = 60, g_tmSize = 48;                                          // прозрачность фона %, высота шрифта
 struct TmState { HWND hwnd; int mode, end, pos[2], blinkLeft, blinkRound; BOOL run, blinkOff; ULONGLONG start, acc, target, deadline, blinkNext, blinkAgainAt; wchar_t last[16]; };
 static TmState g_tmState[5]; static int g_tmCurrent, g_tmMenuSlot;
+static volatile LONG g_tmClickN, g_tmClickCnt; static int g_tmClickSlot;           // секундомер «Старт по клику»: сколько кликов ждём, сколько было, чей слот
 #define g_hwndTm (g_tmState[g_tmCurrent].hwnd)
 #define g_tmMode (g_tmState[g_tmCurrent].mode)
 #define g_tmEnd (g_tmState[g_tmCurrent].end)
@@ -697,6 +698,11 @@ X(L_TM_SHUTMSG, "timer.shutdown_note", L"DKeys: таймер") \
 X(L_TM_SWPAUSE, "timer.sw_pause", L"Секундомер: пауза") \
 X(L_TM_SWSTART, "timer.sw_start", L"Секундомер: старт") \
 X(L_TM_SWRESET, "timer.sw_reset", L"Секундомер: сбросить") \
+X(L_TM_SWOPEN, "timer.sw_open", L"Секундомер") \
+X(L_TM_CLICKST, "timer.click_start", L"Старт по клику") \
+X(L_TM_CLICK1, "timer.click_n1", L"%d клик") \
+X(L_TM_CLICK2, "timer.click_n2", L"%d клика") \
+X(L_TM_CLICK5, "timer.click_n5", L"%d кликов") \
 X(L_TM_TPAUSE, "timer.t_pause", L"Таймер: пауза") \
 X(L_TM_TSTART, "timer.t_start", L"Таймер: старт") \
 X(L_TM_TRESET, "timer.t_reset", L"Таймер: сбросить") \
@@ -869,6 +875,16 @@ static void Log(const wchar_t *fmt, ...) {
 #else
 #define Log(...) ((void)0)
 #endif
+
+// След причины выхода (всегда включён, одна строка на событие): %TEMP%\dkeys_exit.log - чтобы понять, почему DKeys пропал из трея
+static void ExitTrace(const wchar_t *why, UINT64 a = 0) {
+    wchar_t b[200], p[MAX_PATH]; SYSTEMTIME st; GetLocalTime(&st);
+    int n = wsprintfW(b, L"%04u-%02u-%02u %02u:%02u:%02u pid=%u %s %u\r\n", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, GetCurrentProcessId(), why, (UINT)a);
+    GetTempPathW(MAX_PATH, p); lstrcatW(p, L"dkeys_exit.log");
+    char u[500]; int l = WideCharToMultiByte(CP_UTF8, 0, b, n, u, 500, NULL, NULL);
+    HANDLE h = CreateFileW(p, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_ALWAYS, 0, NULL);
+    if (h != INVALID_HANDLE_VALUE) { DWORD w; WriteFile(h, u, l, &w, NULL); CloseHandle(h); }
+}
 
 /* ---------- toast ---------- */
 static wchar_t g_toastText[600]; static BOOL g_toastMulti;       // g_toastMulti: текст из нескольких строк (список событий) - слева, показывается дольше
@@ -4087,7 +4103,7 @@ static void ExecBind(const Bind *b) {
     case A_CALENDAR: CalAction(b->arg); break;
     case A_TRAYMENU: if (g_trayOpen) { EndMenu(); break; } if (RecBusy()) { RecMark(); break; } g_trayAlign = TPM_CENTERALIGN | TPM_VCENTERALIGN; TrayMenu(); break;     // во время записи этот хоткей ставит метку дубля
     case A_TAKE: RecMark(); break;
-    case A_EXIT: DestroyWindow(g_hwnd); break;
+    case A_EXIT: ExitTrace(L"action exit"); DestroyWindow(g_hwnd); break;
     case A_KILL: GuardKillSpec(b->arg); break;
     case A_SCRIPTN: RunScriptN(b->n); break;
     case A_SCENE: RecScene(b->n); break;
@@ -4947,6 +4963,12 @@ static LRESULT CALLBACK LLMouse(int code, WPARAM wp, LPARAM lp) {
     }
     if (code == HC_ACTION && (wp == WM_LBUTTONDOWN || wp == WM_RBUTTONDOWN || wp == WM_MBUTTONDOWN || wp == WM_XBUTTONDOWN)) {
         TypedClear();
+        if (g_tmClickN && wp == WM_LBUTTONDOWN) {                                       // старт секундомера по клику (клики по самому секундомеру не считаются)
+            HWND wt = WindowFromPoint(((MSLLHOOKSTRUCT *)lp)->pt);
+            if (!wt || wt != g_tmState[g_tmClickSlot].hwnd) {
+                if (++g_tmClickCnt >= g_tmClickN) { g_tmClickN = 0; PostMessageW(g_hwnd, WM_APP_TMCLICK, 0, 0); }
+            }
+        }
         if (g_popup) {
             MSLLHOOKSTRUCT *m = (MSLLHOOKSTRUCT *)lp; RECT r;
             HWND p = g_hwndPop;
@@ -6350,6 +6372,7 @@ static void TmText(wchar_t *b) {
     if (g_tmMode == 2) t = ms >= g_tmTarget ? 0 : (g_tmTarget - ms + 999) / 1000; else t = ms / 1000;
     int h = (int)(t / 3600), m = (int)(t / 60 % 60), s = (int)(t % 60);
     if (h) wsprintfW(b, L"%d:%02d:%02d", h, m, s); else wsprintfW(b, L"%02d:%02d", m, s);
+    if (g_tmMode == 1) wsprintfW(b + lstrlenW(b), L".%d", (int)(ms / 100 % 10));       // у секундомера - десятые доли
 }
 static void TmSave(void) {
     wchar_t v[32], key[24];
@@ -6543,7 +6566,7 @@ static void TmEnsure(int mode) {
     if (!MonitorFromPoint(p, MONITOR_DEFAULTTONULL)) { p.x = 80; p.y = 80; }
     g_hwndTm = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, L"DKTimer", L"", WS_POPUP, p.x, p.y, 10, 10, NULL, NULL, g_inst, NULL);
     if (!g_hwndTm) { g_tmMode = 0; return; }
-    SetTimer(g_hwndTm, 1, 250, NULL);
+    SetTimer(g_hwndTm, 1, 50, NULL);
     TmPaint();
     ShowWindow(g_hwndTm, SW_SHOWNA);
 }
@@ -6668,15 +6691,33 @@ static void TmCommand(int id) {
     else if (k == 15 || k == 16) { TmEnsure(g_tmMode ? g_tmMode : 1); if (g_hwndTm) TmPick(k == 15); }
     else if (k >= 20 && k <= 24) { TmEnsure(g_tmMode ? g_tmMode : 1); g_tmAlpha = (k - 20) * 25; TmSave(); TmPaint(); }
     else if (k >= 30 && k <= 34) { TmEnsure(g_tmMode ? g_tmMode : 1); g_tmSize = kTmSize[k - 30]; TmSave(); TmPaint(); }
-    else if (k == 40) TmClose();
+    else if (k == 7) TmEnsure(1);                        // открыть секундомер без запуска
+    else if (k >= 70 && k <= 74) {                       // старт по клику: тот же пункт ещё раз - отмена
+        int n = k - 69;
+        if (g_tmClickN == n) g_tmClickN = 0;
+        else {
+            TmEnsure(1); if (g_hwndTm) {
+                TmBlinkCancel(); g_tmAcc = 0; g_tmRun = FALSE; TmPaint();
+                g_tmClickSlot = g_tmCurrent; g_tmClickCnt = 0; g_tmClickN = n;
+            }
+        }
+    }
+    else if (k == 40) { if (g_tmClickN && g_tmClickSlot == g_tmCurrent) g_tmClickN = 0; TmClose(); }
     else if (k == 41) { RunHidden(L"shutdown.exe /a"); g_shutPend = FALSE; Toast(Tr(L_TM_CANCELED)); }
     g_tmCurrent = saved;
 }
 static HMENU TmMenu(int slot) {
     g_tmCurrent = g_tmMenuSlot = slot;
     HMENU m = CreatePopupMenu(), add = CreatePopupMenu(), view = CreatePopupMenu(), al = CreatePopupMenu(), sz = CreatePopupMenu();
+    AppendMenuW(m, MF_STRING, TM_ID + 7, Tr(L_TM_SWOPEN));
     AddHk(m, MF_STRING, TM_ID + 1, g_tmMode == 1 && g_tmRun ? Tr(L_TM_SWPAUSE) : Tr(L_TM_SWSTART), A_STOPWATCH);
     AppendMenuW(m, MF_STRING, TM_ID + 2, Tr(L_TM_SWRESET));
+    HMENU ck = CreatePopupMenu();
+    for (int i = 1; i <= 5; i++) {
+        wchar_t t[40]; wsprintfW(t, Tr(i == 1 ? L_TM_CLICK1 : i < 5 ? L_TM_CLICK2 : L_TM_CLICK5), i);
+        AppendMenuW(ck, MF_STRING | (g_tmClickN == i && g_tmClickSlot == slot ? MF_CHECKED : 0), TM_ID + 69 + i, t);
+    }
+    AppendMenuW(m, MF_POPUP, (UINT_PTR)ck, Tr(L_TM_CLICKST));
     AppendMenuW(m, MF_SEPARATOR, 0, NULL);
     AppendMenuW(m, MF_STRING, TM_ID + 5, Tr(L_TM_ENTER));
     HMENU rm = CreatePopupMenu();
@@ -14737,6 +14778,11 @@ static LRESULT CALLBACK MainProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     }
     case WM_APP_KEY: PopupKey((UINT)w, (UINT)(l >> 16) & 0xFF, (WCHAR)(l & 0xFFFF)); return 0;
     case WM_APP_CLOSE: PopupClose(); return 0;
+    case WM_APP_TMCLICK: {
+        int saved = g_tmCurrent; g_tmCurrent = g_tmClickSlot;
+        if (g_hwndTm && g_tmMode == 1 && !g_tmRun) { g_tmAcc = 0; g_tmStart = GetTickCount64(); g_tmRun = TRUE; TmPaint(); }
+        g_tmCurrent = saved; return 0;
+    }
     case WM_APP_VCMD: { wchar_t *t = (wchar_t *)l; if (t && !Defer(m, t)) { VoiceCmd(t); Free(t); } return 0; }
     case WM_APP_PCLICK: PopupChoose((int)w); return 0;
     case WM_APP_PTAB: PopupTab((int)w); return 0;
@@ -14778,9 +14824,10 @@ static LRESULT CALLBACK MainProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             if (GetSystemPowerStatus(&sp) && sp.ACLineStatus != 255) { int ac = sp.ACLineStatus == 1; if (ac != g_acPrev) { int was = g_acPrev; g_acPrev = ac; if (was != -1) SchEvent(ac ? SE_AC : SE_BATT); } }
         }
         return TRUE;
-    case WM_QUERYENDSESSION: return TRUE;
-    case WM_ENDSESSION: if (w) { for (int i = 0; i < g_nhid; i++) if (IsWindow(g_hid[i])) ShowWindow(g_hid[i], SW_SHOW); } return 0;
-    case WM_DESTROY: GuardStop(); CalClose(); if (RecNs::hw) DestroyWindow(RecNs::hw); VolNs::Stop(); DupNs::Stop(); PhoneNs::Stop(); CamRecNs::Stop(); RecNs::CamWkStop(); CamSrcNs::Stop(); PostQuitMessage(0); return 0;     // запись корректно дописывается
+    case WM_QUERYENDSESSION: ExitTrace(L"QUERYENDSESSION", l); return TRUE;
+    case WM_CLOSE: ExitTrace(L"WM_CLOSE"); DestroyWindow(h); return 0;
+    case WM_ENDSESSION: ExitTrace(L"ENDSESSION", w); if (w) { for (int i = 0; i < g_nhid; i++) if (IsWindow(g_hid[i])) ShowWindow(g_hid[i], SW_SHOW); } return 0;
+    case WM_DESTROY: ExitTrace(L"WM_DESTROY"); GuardStop(); CalClose(); if (RecNs::hw) DestroyWindow(RecNs::hw); VolNs::Stop(); DupNs::Stop(); PhoneNs::Stop(); CamRecNs::Stop(); RecNs::CamWkStop(); CamSrcNs::Stop(); PostQuitMessage(0); return 0;     // запись корректно дописывается
     }
     if (m == g_msgTaskbar && m) { TrayAdd(); return 0; }
     return DefWindowProcW(h, m, w, l);
@@ -14918,8 +14965,14 @@ static int Run(void) {
     if (g_histOn) AddClipboardFormatListener(g_hwnd);
     RecShowSync(); VolSync(); DupSync(); CamRecSync(); TmResumeSaved();
     SchEvent(SE_START); SchBadToast(); RemStart(); CalSyncStart();
-    MSG msg;
-    while (GetMessageW(&msg, NULL, 0, 0) > 0) { if (g_hwndRec && IsDialogMessageW(g_hwndRec, &msg)) continue; TranslateMessage(&msg); DispatchMessageW(&msg); }
+    MSG msg; int gm, bad = 0;
+    ExitTrace(L"start");
+    while ((gm = (int)GetMessageW(&msg, NULL, 0, 0)) != 0) {
+        if (gm < 0) { if (++bad > 100) { ExitTrace(L"GetMessage error", GetLastError()); break; } Sleep(50); continue; }   // сбой GetMessage - не выходить сразу
+        bad = 0;
+        if (g_hwndRec && IsDialogMessageW(g_hwndRec, &msg)) continue; TranslateMessage(&msg); DispatchMessageW(&msg);
+    }
+    ExitTrace(L"loop end", (UINT64)msg.wParam);
     for (int i = 0; i < g_nhid; i++) if (IsWindow(g_hid[i])) ShowWindow(g_hid[i], SW_SHOW);
     Shell_NotifyIconW(NIM_DELETE, &g_nid);
     PostThreadMessageW(g_hookTid, WM_QUIT, 0, 0);
