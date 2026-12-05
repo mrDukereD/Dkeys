@@ -14926,6 +14926,38 @@ static void MakeScripts(void) {                                                 
     lstrcpynW(f, g_pyDir, MAX_PATH); Cat(f, MAX_PATH, L"onreminder.py"); WriteText(f, kEx6);
 }
 
+// Сторож: DKeys.exe watch <pid> - отдельный процесс без окон; ждёт завершения DKeys и пишет в %TEMP%\dkeys_exit.log код выхода
+// (0 - обычный выход, 1 - убит снаружи, 0xC... - падение) и список процессов в тот момент
+static int WatchProc(DWORD pid) {
+    HANDLE ph = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!ph) return 1;
+    WaitForSingleObject(ph, INFINITE);
+    DWORD code = 0; GetExitCodeProcess(ph, &code); CloseHandle(ph);
+    wchar_t *b = (wchar_t *)Alloc(2200 * sizeof(wchar_t)); if (!b) return 1;
+    SYSTEMTIME st; GetLocalTime(&st);
+    int n = wsprintfW(b, L"%04u-%02u-%02u %02u:%02u:%02u watch: pid=%u exit=0x%08X procs:", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, pid, code);
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap != INVALID_HANDLE_VALUE) {
+        PROCESSENTRY32W pe; pe.dwSize = sizeof pe;
+        for (BOOL ok = Process32FirstW(snap, &pe); ok && n < 1900; ok = Process32NextW(snap, &pe)) n += wsprintfW(b + n, L" %s", pe.szExeFile);
+        CloseHandle(snap);
+    }
+    b[n++] = L'\r'; b[n++] = L'\n';
+    wchar_t p[MAX_PATH]; GetTempPathW(MAX_PATH, p); lstrcatW(p, L"dkeys_exit.log");
+    char *u = (char *)Alloc(n * 3 + 4); int l = u ? WideCharToMultiByte(CP_UTF8, 0, b, n, u, n * 3 + 4, NULL, NULL) : 0;
+    HANDLE h = CreateFileW(p, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_ALWAYS, 0, NULL);
+    if (h != INVALID_HANDLE_VALUE) { DWORD w; if (l) WriteFile(h, u, l, &w, NULL); CloseHandle(h); }
+    return 0;
+}
+
+static void WatchStart(void) {
+    wchar_t exe[MAX_PATH], cmd[MAX_PATH + 40];
+    GetModuleFileNameW(NULL, exe, MAX_PATH);
+    wsprintfW(cmd, L"\"%s\" watch %u", exe, GetCurrentProcessId());
+    STARTUPINFOW si; PROCESS_INFORMATION pi; memset(&si, 0, sizeof si); si.cb = sizeof si;
+    if (CreateProcessW(NULL, cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW | DETACHED_PROCESS, NULL, NULL, &si, &pi)) { CloseHandle(pi.hThread); CloseHandle(pi.hProcess); }
+}
+
 static int Run(void) {
     g_heap = GetProcessHeap();
     g_inst = GetModuleHandleW(NULL);
@@ -14937,6 +14969,10 @@ static int Run(void) {
             const wchar_t *w = u ? L"vcamunreg" : L"vcamreg"; int i = 0;
             while (w[i] && (c[i] | 32) == w[i]) i++;
             if (!w[i] && (c[i] == L' ' || !c[i])) return PhoneNs::RegCmd(!u);
+        }
+        if ((c[0] | 32) == L'w' && (c[1] | 32) == L'a' && (c[2] | 32) == L't' && (c[3] | 32) == L'c' && (c[4] | 32) == L'h' && c[5] == L' ') {
+            DWORD pid = 0; for (const wchar_t *d = c + 6; *d >= L'0' && *d <= L'9'; d++) pid = pid * 10 + (*d - L'0');
+            return pid ? WatchProc(pid) : 1;
         }
         if ((c[0] | 32) == L'd' && (c[1] | 32) == L'o' && (c[2] == L' ' || !c[2])) {
             c += 2; while (*c == L' ') c++;
@@ -15001,7 +15037,7 @@ static int Run(void) {
     RecShowSync(); VolSync(); DupSync(); CamRecSync(); TmResumeSaved();
     SchEvent(SE_START); SchBadToast(); RemStart(); CalSyncStart();
     MSG msg; int gm, bad = 0;
-    ExitTrace(L"start");
+    ExitTrace(L"start"); WatchStart();
     while ((gm = (int)GetMessageW(&msg, NULL, 0, 0)) != 0) {
         if (gm < 0) { if (++bad > 100) { ExitTrace(L"GetMessage error", GetLastError()); break; } Sleep(50); continue; }   // сбой GetMessage - не выходить сразу
         bad = 0;

@@ -1,0 +1,34 @@
+# Картинка из буфера -> папка DIR (PNG), в курсор вставляется {wp_имя.png}
+# .dpy: спрашивает имя файла, сохраняет картинку из буфера обмена и печатает метку для вставки.
+import os, re, subprocess, sys, tkinter as tk
+from tkinter import simpledialog, messagebox
+
+DIR = os.path.join(os.path.expanduser("~"), "Pictures", "wp")   # поменяйте на папку картинок своего сайта
+
+def save_clip(path):
+    ps = ("Add-Type -AssemblyName System.Windows.Forms,System.Drawing;"
+          "$i=[Windows.Forms.Clipboard]::GetImage();"
+          "if(-not $i){exit 2};"
+          "$i.Save('" + path.replace("'", "''") + "',[Drawing.Imaging.ImageFormat]::Png)")
+    return subprocess.run(["powershell", "-NoProfile", "-STA", "-Command", ps],
+                          creationflags=0x08000000).returncode
+
+root = tk.Tk()
+root.withdraw()
+root.attributes("-topmost", True)
+
+name = simpledialog.askstring("Картинка в WordPress", "Имя файла:", parent=root)
+if not name:
+    sys.exit()
+name = re.sub(r'[\\/:*?"<>|\s]+', "_", name.strip())
+if not name.lower().endswith(".png"):
+    name += ".png"
+path = os.path.join(DIR, name)
+
+if os.path.exists(path) and not messagebox.askyesno("Файл есть", name + " уже есть. Заменить?", parent=root):
+    sys.exit()
+os.makedirs(DIR, exist_ok=True)
+if save_clip(path) != 0:
+    messagebox.showerror("Ошибка", "В буфере обмена нет картинки.", parent=root)
+    sys.exit()
+print("{wp_" + name + "}", end="")

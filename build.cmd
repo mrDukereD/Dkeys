@@ -57,4 +57,5 @@ copy /y "%VOUT%\dkvcam.dll" "%DEST%\dkvcam.dll" >nul 2>&1 && (echo installed %DE
 echo WARNING: could not update %DEST%\dkvcam.dll (busy), the old one stays; DKeys.exe is installed
 :dlldone
 echo starting %DEST%\DKeys.exe
-start "" "%DEST%\DKeys.exe" <nul >nul 2>&1
+rem start via WMI: the new DKeys is not a child of this console and not in its job (otherwise closing Claude/terminal that ran the build kills DKeys)
+powershell -NoProfile -Command "$q=[char]34; Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{CommandLine=$q+'%DEST%\DKeys.exe'+$q; CurrentDirectory='%DEST%'} | Out-Null" >nul 2>&1
