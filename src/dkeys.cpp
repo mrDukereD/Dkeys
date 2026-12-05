@@ -220,7 +220,7 @@ static volatile LONG g_tmClickN, g_tmClickCnt; static int g_tmClickSlot;        
 struct CamRec { wchar_t name[64]; int on, interval, limitMB, quality, minFree, hFrom, hTo, motion, dark, stamp, rot; wchar_t dir[MAX_PATH]; };      // регистратор камеры: секция [Cam:имя]; rot - поворот картинки (0..3 по 90° по часовой), общий с окном вебкамеры (ключ Rotate)
 static CamRec g_cr[16]; static int g_ncr;
 static void CamRecSync(void); static void CamRecToggle(const wchar_t *n); static void CamRecDlg(const wchar_t *n); static BOOL CamRecOn(const wchar_t *n);
-static wchar_t g_cfgCamDev[80]; static int g_cfgCamW, g_cfgCamH, g_cfgCamFps, g_cfgWin[4];   // [Camera] в ini: камера, разрешение, x,y,ширина,высота окна
+static wchar_t g_cfgCamDev[80]; static int g_cfgCamW, g_cfgCamH, g_cfgCamFps, g_cfgWin[4], g_cfgCamTop;   // [Camera] в ini: камера, разрешение, x,y,ширина,высота окна, поверх окон
 static DWORD g_ignoreSeq, g_ownSeq;
 struct CalSrc { wchar_t id[24]; COLORREF col; BOOL show, sync, prov; };             // источник календаря: id (local | имя | имя:профиль), цвет плашек, показывать, синхронизируется ли (подключён - тогда удаление надгробие, пока не отправлено), prov - есть скрипт в папке calendars
 static int g_calSyncMin = 15;                                                       // [Calendar] SyncMinutes: период синхронизации, минут (0 - только вручную)
@@ -670,6 +670,7 @@ X(L_CAM_MCAM, "cam.menu_camera", L"Камера") \
 X(L_CAM_MRES, "cam.menu_resolution", L"Разрешение") \
 X(L_CAM_MSET, "cam.menu_settings", L"Настройки") \
 X(L_CAM_FULL, "cam.menu_fullscreen", L"Полный экран (F11)") \
+X(L_CAM_TOP, "cam.menu_ontop", L"Поверх окон") \
 X(L_CAM_WND, "cam.window", L"Вебкамера") \
 X(L_CAM_MREC, "cam.menu_rec", L"Регистратор") \
 X(L_CAM_ROT, "cam.menu_rotate", L"Поворот") \
@@ -1430,7 +1431,7 @@ PowerShell=powershell.exe
 
 [Camera]
 ; Веб-камера (действие webcam)
-; Device: имя камеры | Resolution: ШxВ или ШxВ@частота кадров | Window: положение и размер окна x,y,ширина,высота
+; Device: имя камеры | Resolution: ШxВ или ШxВ@частота кадров | Window: положение и размер окна x,y,ширина,высота | OnTop: 1 окно поверх остальных (меню окна «Поверх окон»)
 ;Device=Integrated Camera
 ;Resolution=1920x1080
 ;Window=100,100,800,450
@@ -2044,7 +2045,7 @@ static void CfgDefaults(void) {
     }
     g_tmCurrent = g_tmMenuSlot = 0;
     g_mHover = 300; g_mPos[0] = g_mPos[1] = -99999;
-    g_cfgCamDev[0] = 0; g_cfgCamW = g_cfgCamH = g_cfgCamFps = 0; memset(g_cfgWin, 0, sizeof g_cfgWin);
+    g_cfgCamDev[0] = 0; g_cfgCamW = g_cfgCamH = g_cfgCamFps = 0; memset(g_cfgWin, 0, sizeof g_cfgWin); g_cfgCamTop = 0;
     g_calView = g_calWs = g_calWkn = 0; g_calWk[0] = 8; g_calWk[1] = 20; g_calPanel = 1; g_calDemo = g_calHid = FALSE; g_calAlarm = 10; g_calDefSrc[0] = 0; memset(g_calOn, 0, sizeof g_calOn); memset(g_calWin, 0, sizeof g_calWin);
     g_calRem = g_calSound = TRUE; g_calPopSec = 0; g_calAdTod = 9 * 3600;
     memset(g_calSrc, 0, sizeof g_calSrc); g_ncalSrc = 1; lstrcpyW(g_calSrc[0].id, L"local"); g_calSrc[0].col = RGB(66, 133, 244); g_calSrc[0].show = TRUE;
@@ -2229,7 +2230,8 @@ static void CfgCb(const wchar_t *s, const wchar_t *k, const wchar_t *v) {
             g_cfgCamH = *x ? ToInt(x + 1) : 0; g_cfgCamFps = 0;
             while (*x && *x != L'@') x++;
             if (*x) g_cfgCamFps = ToInt(x + 1);
-        } else if (!lstrcmpiW(k, L"Window")) {
+        } else if (!lstrcmpiW(k, L"OnTop")) g_cfgCamTop = ToInt(v) != 0;
+        else if (!lstrcmpiW(k, L"Window")) {
             const wchar_t *q = v;
             for (int i = 0; i < 4; i++) { g_cfgWin[i] = ToInt(q); while (*q && *q != L',') q++; if (*q) q++; }
         }
@@ -5137,7 +5139,7 @@ static void Reload(void) {
 /* ---------- веб-камера (DirectShow): предпросмотр в окне ---------- */
 struct CamRes { int w, h, idx; LONGLONG iv; };
 #define CAMSTYLE (WS_OVERLAPPEDWINDOW & ~WS_MAXIMIZEBOX)
-enum { CAM_DEV = 0x6000, CAM_RES = 0x6100, CAM_FULL = 0x6200, CAM_SET = 0x6300, CAM_REC = 0x6400, CAM_ROT = 0x6500 };
+enum { CAM_DEV = 0x6000, CAM_RES = 0x6100, CAM_FULL = 0x6200, CAM_SET = 0x6300, CAM_REC = 0x6400, CAM_ROT = 0x6500, CAM_TOP = 0x6600 };
 static HWND g_hwndCam;
 static HMENU g_camMenu, g_camPopDev, g_camPopRes, g_camPopSet, g_camPopRec, g_camPopRot, g_camPopPh;
 static IGraphBuilder *g_gb; static ICaptureGraphBuilder2 *g_cgb; static IBaseFilter *g_capf;
@@ -5416,6 +5418,8 @@ static void CamMenuBuild(void) {
         AppendMenuW(g_camPopRec, MF_STRING | (CamRecOn(g_camName[g_curDev]) ? MF_CHECKED : 0), CAM_REC, Tr(L_CAM_RECON));
         AppendMenuW(g_camPopRec, MF_STRING, CAM_REC + 1, Tr(L_CAM_RECSET));
     }
+    { wchar_t t[80] = L""; if (g_cfgCamTop) lstrcpyW(t, L"\x2713 "); Cat(t, 80, Tr(L_CAM_TOP));      // у пунктов строки меню нет галочки - знак в тексте
+      ModifyMenuW(g_camMenu, CAM_TOP, MF_BYCOMMAND | MF_STRING | MF_RIGHTJUSTIFY, CAM_TOP, t); }
     DrawMenuBar(g_hwndCam);
 }
 static void CamQuerySize(void) {          // реальный размер картинки из графа
@@ -5596,6 +5600,10 @@ static LRESULT CALLBACK CamProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         }
         else if (id >= 780 && id < 790) PhMenuCmd(id);                               // подменю «Камера телефона»
         else if (id == CAM_FULL) CamFull(!g_camFull);
+        else if (id == CAM_TOP) {                                                    // поверх окон: на лету, запоминается в [Camera] OnTop
+            g_cfgCamTop = !g_cfgCamTop; IniSet(L"Camera", L"OnTop", g_cfgCamTop ? L"1" : L"0");
+            SetWindowPos(h, g_cfgCamTop ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE); CamMenuBuild();
+        }
         else if (id == CAM_REC && g_curDev < g_ncam) { CamRecToggle(g_camName[g_curDev]); CamMenuBuild(); }
         else if (id == CAM_REC + 1 && g_curDev < g_ncam) CamRecDlg(g_camName[g_curDev]);
         return 0;
@@ -5680,7 +5688,8 @@ static void CamOpen(void) {
     AppendMenuW(g_camMenu, MF_POPUP, (UINT_PTR)g_camPopSet, Tr(L_CAM_MSET));
     AppendMenuW(g_camMenu, MF_POPUP, (UINT_PTR)g_camPopRec, Tr(L_CAM_MREC));
     AppendMenuW(g_camMenu, MF_STRING, CAM_FULL, Tr(L_CAM_FULL));
-    g_hwndCam = CreateWindowExW(0, L"DKCam", Tr(L_CAM_WND), CAMSTYLE, CW_USEDEFAULT, CW_USEDEFAULT, 640, 480, NULL, g_camMenu, g_inst, NULL);
+    AppendMenuW(g_camMenu, MF_STRING | MF_RIGHTJUSTIFY, CAM_TOP, Tr(L_CAM_TOP));      // справа; галочку в тексте ставит CamMenuBuild
+    g_hwndCam = CreateWindowExW(g_cfgCamTop ? WS_EX_TOPMOST : 0, L"DKCam", Tr(L_CAM_WND), CAMSTYLE, CW_USEDEFAULT, CW_USEDEFAULT, 640, 480, NULL, g_camMenu, g_inst, NULL);
     if (!g_hwndCam) { DestroyMenu(g_camMenu); return; }
     int dev = 0;
     for (int i = 0; i < g_ncam; i++) if (!lstrcmpiW(g_camName[i], g_cfgCamDev)) dev = i;
