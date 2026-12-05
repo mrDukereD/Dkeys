@@ -5188,9 +5188,27 @@ static void RotRgb(const BYTE *src, int w, int h, BOOL top, int rot, BYTE *dst) 
         }
     }
 }
+/* Уменьшение кадра RGB24 в k раз по обеим сторонам усреднением блоков k x k: src как у RotRgb, dst сверху вниз (w/k x h/k), строки по 4 байта.
+   Для показа повёрнутого кадра: StretchDIBits с HALFTONE из 4K не успевает за 30 fps (~40-80 мс на кадр), из уменьшенного - успевает. */
+static void DownRgb(const BYTE *src, int w, int h, BOOL top, int k, BYTE *dst) {
+    int ss = (w * 3 + 3) & ~3, nw = w / k, nh = h / k, ds = (nw * 3 + 3) & ~3; unsigned kk = (unsigned)(k * k);
+    for (int y = 0; y < nh; y++) {
+        BYTE *d = dst + (size_t)y * ds;
+        for (int x = 0; x < nw; x++, d += 3) {
+            unsigned s0 = 0, s1 = 0, s2 = 0;
+            for (int j = 0; j < k; j++) {
+                int sy = y * k + j; const BYTE *p = src + (size_t)(top ? sy : h - 1 - sy) * ss + (size_t)x * k * 3;
+                for (int i = 0; i < k; i++, p += 3) { s0 += p[0]; s1 += p[1]; s2 += p[2]; }
+            }
+            d[0] = (BYTE)(s0 / kk); d[1] = (BYTE)(s1 / kk); d[2] = (BYTE)(s2 / kk);
+        }
+    }
+}
 static int g_camZ = 100, g_camCx = 5000, g_camCy = 5000;     // зум вида в %, центр вида в долях картинки (0..10000)
 static volatile LONG g_camRot;                          // поворот картинки в окне вебкамеры (0..3); свой для каждой камеры (ini [Cam:имя] Rotate)
 static BYTE *g_rotBuf; static long g_rotCap; static int g_rotW, g_rotH;     // повёрнутый кадр для показа (под g_pvCs), сверху вниз
+static BYTE *g_dnBuf; static long g_dnCap;                // уменьшенный кадр перед поворотом (только поток графа)
+static volatile LONG g_rotK = 1;                          // во сколько раз уменьшать кадр для показа с поворотом (CamLayout: кадр крупнее картинки на экране)
 struct FrameCb : public ISampleGrabberCB {
     STDMETHODIMP QueryInterface(REFIID r, void **p) { if (IsEqualIID(r, IID_IUnknown) || IsEqualIID(r, IID_ISampleGrabberCB)) { *p = this; return S_OK; } *p = NULL; return E_NOINTERFACE; }
     STDMETHODIMP_(ULONG) AddRef() { return 2; }
@@ -5200,10 +5218,16 @@ struct FrameCb : public ISampleGrabberCB {
         if (g_srcSub && n > 0) CamSrcFeed(b, n, g_sgW, g_sgH, g_sgTop);      // оверлей камеры в записи: кадр без поворота окна
         LONG rot = g_camRot;
         if (rot && n > 0 && g_sgW > 0 && g_sgH > 0 && (long)((g_sgW * 3 + 3) & ~3) * g_sgH <= n) {     // поворот для показа: в потоке графа, окну остаётся только вывести
-            long need = (long)(((((rot & 1) ? g_sgH : g_sgW) * 3 + 3) & ~3)) * ((rot & 1) ? g_sgW : g_sgH);
+            const BYTE *s = b; int sw = g_sgW, sh = g_sgH; BOOL top = g_sgTop; LONG k = g_rotK;
+            if (k > 1 && sw / k > 0 && sh / k > 0) {                                 // кадр намного крупнее картинки в окне - сначала уменьшить
+                long dn = (long)(((sw / k) * 3 + 3) & ~3) * (sh / k);
+                if (dn > g_dnCap) { Free(g_dnBuf); g_dnBuf = (BYTE *)Alloc(dn); g_dnCap = g_dnBuf ? dn : 0; }
+                if (g_dnBuf) { DownRgb(b, sw, sh, top, k, g_dnBuf); s = g_dnBuf; sw /= k; sh /= k; top = TRUE; }
+            }
+            long need = (long)(((((rot & 1) ? sh : sw) * 3 + 3) & ~3)) * ((rot & 1) ? sw : sh);
             EnterCriticalSection(&g_pvCs);
             if (need > g_rotCap) { Free(g_rotBuf); g_rotBuf = (BYTE *)Alloc(need); g_rotCap = g_rotBuf ? need : 0; }
-            if (g_rotBuf) { RotRgb(b, g_sgW, g_sgH, g_sgTop, rot, g_rotBuf); g_rotW = (rot & 1) ? g_sgH : g_sgW; g_rotH = (rot & 1) ? g_sgW : g_sgH; }
+            if (g_rotBuf) { RotRgb(s, sw, sh, top, rot, g_rotBuf); g_rotW = (rot & 1) ? sh : sw; g_rotH = (rot & 1) ? sw : sh; }
             LeaveCriticalSection(&g_pvCs);
             if (g_hwndCam) InvalidateRect(g_hwndCam, NULL, FALSE);
         }
@@ -5328,6 +5352,7 @@ static void CamLayout(void) {            // картинка по центру �
     long long Wc = (long long)w * g_camZ / 100, Hc = (long long)h * g_camZ / 100;
     g_camZr.left = g_camPic.left + w / 2 - (int)(g_camCx * Wc / 10000); g_camZr.top = g_camPic.top + h / 2 - (int)(g_camCy * Hc / 10000);
     g_camZr.right = g_camZr.left + (int)Wc; g_camZr.bottom = g_camZr.top + (int)Hc;
+    { LONG k = 1; if (Wc > 0 && Hc > 0) { long long kx = vw / Wc, ky = vh / Hc; k = (LONG)(kx < ky ? kx : ky); } g_rotK = k < 1 ? 1 : k > 8 ? 8 : k; }     // для показа с поворотом: не крупнее картинки на экране
     if (!g_camRot) { int fw = CamCW() < g_vidW ? (int)(Wc * g_vidW / CamCW()) : (int)Wc; g_vwin->SetWindowPosition(g_camZr.left - (fw - (int)Wc) / 2, g_camZr.top, fw, (int)Hc); }       // поля обрезаются границей окна
 }
 static void CamViewReset(void) { g_camZ = 100; g_camCx = g_camCy = 5000; }
@@ -5482,6 +5507,7 @@ static BOOL CamStart(int dev, int ri) {
     g_vwin->put_Owner((OAHWND)g_hwndCam);
     g_vwin->put_MessageDrain((OAHWND)g_hwndCam);
     g_vwin->put_WindowStyle(WS_CHILD | WS_CLIPSIBLINGS | WS_CLIPCHILDREN);
+    g_vwin->put_AutoShow(OAFALSE);       // иначе рендерер сам показывает окно при Run/смене состояния (и при переезде на другой монитор) - поверх повёрнутой картинки, мелькание
     CamLayout();
     g_vwin->put_Visible(OATRUE);
     { CamRec *cr = CrGet(g_camName[dev], FALSE); CamApplyRot(cr ? cr->rot : 0); }     // поворот этой камеры из ini
